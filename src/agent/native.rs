@@ -27,7 +27,7 @@ use super::quality::{FinishGate, command_succeeded};
 use super::repeats::RepeatGuard;
 use super::research::task_with_documentation;
 use super::runaway::ends_in_a_loop;
-use super::tool::{Tool, ToolCall, strip_code_fence};
+use super::tool::{Tool, ToolCall, expected_arguments, strip_code_fence};
 use super::{
     AgentConfig, AgentEvent, Confirmer, HistorySink, LoopKind, Reporter, RunContinuation, TextKind,
     earlier_turns_section, effective_context, ensure_workspace_exists,
@@ -827,7 +827,7 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
                 outcome.question = Some(self.acknowledge_question(id, question))
             }
             Ok(tool) => self.run_tool(id, call, tool).await,
-            Err(error) => self.reject(id, &error),
+            Err(error) => self.reject(id, call, &error),
         }
     }
 
@@ -880,14 +880,17 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         self.record(Message::Tool { id, content });
     }
 
-    /// Record a rejected call so the model can retry it.
-    fn reject(&mut self, id: String, error: &anyhow::Error) {
+    /// Record a rejected call with its expected signature so the model can
+    /// fix the argument names on its next step, and feed it to the repeat
+    /// guard so identical bad calls cannot loop indefinitely.
+    fn reject(&mut self, id: String, call: &Invocation, error: &anyhow::Error) {
         self.reporter
             .notice(format!("\n⚠️  Tool call rejected: {error}"));
-        self.record(Message::Tool {
-            id,
-            content: format!("Error: {error}. Retry with the exact argument names."),
-        });
+        let feedback = rejection_feedback(call, error);
+        let content = self
+            .repeat_guard
+            .model_result(&call.name, &call.arguments, &feedback);
+        self.record(Message::Tool { id, content });
     }
 
     /// The finish gate's feedback when a finish now would be premature;
@@ -1179,6 +1182,45 @@ fn identified_calls(calls: Vec<Invocation>, step: usize) -> Vec<Invocation> {
         .enumerate()
         .map(|(position, call)| call.with_id(format!("call_{step}_{position}")))
         .collect()
+}
+
+/// Actionable error message for a rejected tool call: states what failed,
+/// what argument keys the model sent, the expected parameter signature, and
+/// a targeted hint when `edit_file` was called with `content` instead of
+/// `old_string`/`new_string`.
+fn rejection_feedback(call: &Invocation, error: &anyhow::Error) -> String {
+    let mut message = format!("Error: {error}.");
+    let sent_keys = sent_argument_keys(&call.arguments);
+
+    if !sent_keys.is_empty() {
+        message.push_str(&format!(" You sent keys: {}.", sent_keys.join(", ")));
+    }
+
+    if let Some(expected) = expected_arguments(&call.name) {
+        message.push_str(&format!(
+            " Expected arguments for {}: {expected}.",
+            call.name
+        ));
+    }
+
+    if call.name == "edit_file" && sent_keys.iter().any(|key| key == "content") {
+        message.push_str(
+            " If you want to rewrite the whole file, call write_file instead of edit_file.",
+        );
+    }
+
+    message
+}
+
+/// Top-level JSON object keys present in raw tool `arguments`, sorted for
+/// deterministic error messages; empty when `arguments` is not a JSON object.
+fn sent_argument_keys(raw: &str) -> Vec<String> {
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw.trim()) else {
+        return Vec::new();
+    };
+    let mut keys: Vec<String> = map.keys().cloned().collect();
+    keys.sort();
+    keys
 }
 
 /// Turn a streamed invocation into a typed [`Tool`]; arguments that are not
@@ -1504,7 +1546,7 @@ pub(crate) fn tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "write_file",
-                "description": "Create a new file. To change an existing file use edit_file instead. Write a file longer than about 200 lines in parts: the first part here, then each next part with append_file. Overwriting is allowed only for a file you have read in this run and that has not changed since. Parent directories are created as needed.",
+                "description": "Create a new file, or rewrite an existing file up to 500 lines that you have read or created in this run (files longer than 500 lines must be changed with edit_file). For files longer than about 300 lines, write in parts: write_file with the first part, then append_file with each next part. Parent directories are created as needed.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -3272,5 +3314,46 @@ mod tests {
         let body = request_body("m", &opening(), 8_192, true);
 
         assert_eq!(body["tools"], crate::agent::tools_schema());
+    }
+
+    #[test]
+    fn rejection_feedback_names_sent_keys_expected_args_and_write_file_hint() {
+        let call = Invocation {
+            id: "c1".to_string(),
+            name: "edit_file".to_string(),
+            arguments: r#"{"path":"index.html","content":"<html/>"}"#.to_string(),
+        };
+        let error = anyhow::anyhow!("edit_file requires 'old_string'");
+
+        let message = rejection_feedback(&call, &error);
+
+        assert!(message.contains("edit_file requires 'old_string'"));
+        assert!(message.contains("You sent keys: content, path."));
+        assert!(message.contains("Expected arguments for edit_file: path, old_string, new_string"));
+        assert!(message.contains("call write_file instead of edit_file"));
+    }
+
+    #[tokio::test]
+    async fn repeated_rejected_calls_trip_the_repeat_guard() -> Result<()> {
+        let root = crate::test_support::unique_temp_dir("openbatrangs-native-reject-repeat");
+        let bad_call = tool_call_delta("c1", "edit_file", &json!({"path": "a.py", "content": "x"}));
+        let replies = vec![
+            Reply::openai_stream(std::slice::from_ref(&bad_call)),
+            Reply::openai_stream(std::slice::from_ref(&bad_call)),
+            Reply::openai_stream(std::slice::from_ref(&bad_call)),
+            Reply::openai_stream(std::slice::from_ref(&bad_call)),
+            Reply::openai_stream(std::slice::from_ref(&bad_call)),
+        ];
+
+        let (_sink, _transcript, result) =
+            run_with_transcript(&root, "fix a.py", 10, replies).await?;
+
+        let err = result
+            .err()
+            .context("5 identical rejected calls must stop")?;
+        assert!(format!("{err:#}").contains("repeated the same tool call 5 times"));
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 }

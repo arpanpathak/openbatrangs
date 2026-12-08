@@ -255,8 +255,20 @@ fn append_file_tool(args: &Value) -> Result<Tool> {
 fn edit_file_tool(args: &Value) -> Result<Tool> {
     Ok(Tool::EditFile {
         path: required_path_arg(args, "edit_file")?.to_string(),
-        old_string: required_string_arg(args, "old_string", "edit_file")?.to_string(),
-        new_string: required_string_arg(args, "new_string", "edit_file")?.to_string(),
+        old_string: required_aliased_string_arg(
+            args,
+            &OLD_STRING_ALIASES,
+            "old_string",
+            "edit_file",
+        )?
+        .to_string(),
+        new_string: required_aliased_string_arg(
+            args,
+            &NEW_STRING_ALIASES,
+            "new_string",
+            "edit_file",
+        )?
+        .to_string(),
         replace_all: optional_bool_arg(args, "replace_all")?.unwrap_or(false),
     })
 }
@@ -394,16 +406,62 @@ pub(super) fn required_string_arg<'a>(
 /// Names models use for a path argument besides the documented `path`.
 const PATH_ALIASES: [&str; 5] = ["path", "file_path", "filepath", "file", "filename"];
 
+/// Names models use for `edit_file`'s `old_string` besides the documented name.
+const OLD_STRING_ALIASES: [&str; 6] = ["old_string", "old_text", "old", "search", "target", "find"];
+
+/// Names models use for `edit_file`'s `new_string` besides the documented name.
+const NEW_STRING_ALIASES: [&str; 6] = [
+    "new_string",
+    "new_text",
+    "new",
+    "replace",
+    "replacement",
+    "replace_with",
+];
+
+/// Expected argument summary for each tool, shown when a call is rejected so
+/// the model can fix the parameter names on its next step.
+pub(super) fn expected_arguments(tool_name: &str) -> Option<&'static str> {
+    match tool_name {
+        "list_files" => Some("optional: path"),
+        "read_file" => Some("path (optional: offset, limit, max_chars)"),
+        "grep_files" => Some("pattern (optional: path, max_results)"),
+        "web_search" => Some("query"),
+        "web_read" => Some("url"),
+        "write_file" => Some("path, content"),
+        "append_file" => Some("path, content"),
+        "edit_file" => Some("path, old_string, new_string (optional: replace_all)"),
+        "run_command" => Some("command"),
+        "ask_user" => Some("question (optional: options, multiple)"),
+        "finish" => Some("optional: summary"),
+        _ => None,
+    }
+}
+
 /// Read the path argument under `path` or one of the names models commonly
 /// use instead, so a `file_path` from the model does not fail the call.
 ///
 /// The first alias with a non-null value is used; it must be a string.
 pub(super) fn path_arg(args: &Value) -> Result<Option<&str>> {
-    let key = PATH_ALIASES
-        .iter()
-        .find(|key| present_arg(args, key).is_some());
+    aliased_string_arg(args, &PATH_ALIASES)
+}
+
+/// Read an optional string argument under the first non-null name in `aliases`.
+fn aliased_string_arg<'a>(args: &'a Value, aliases: &[&str]) -> Result<Option<&'a str>> {
+    let key = aliases.iter().find(|key| present_arg(args, key).is_some());
 
     key.map_or(Ok(None), |key| string_arg(args, key))
+}
+
+/// Require a string argument under any name in `aliases`, naming `canonical`
+/// in the error when none is present.
+fn required_aliased_string_arg<'a>(
+    args: &'a Value,
+    aliases: &[&str],
+    canonical: &str,
+    tool_name: &str,
+) -> Result<&'a str> {
+    aliased_string_arg(args, aliases)?.ok_or_else(|| anyhow!("{tool_name} requires '{canonical}'"))
 }
 
 /// Require the path argument of `tool_name`.
@@ -733,5 +791,41 @@ mod tests {
         assert!(question(json!({ "question": "Which?", "options": "a" })).is_err());
         assert!(question(json!({ "question": "Which?", "options": [1] })).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn edit_file_accepts_common_aliases_for_old_and_new_strings() -> Result<()> {
+        let cases = [
+            json!({"path": "a.py", "old_text": "foo", "new_text": "bar"}),
+            json!({"file_path": "a.py", "old": "foo", "new": "bar"}),
+            json!({"path": "a.py", "search": "foo", "replace": "bar"}),
+            json!({"path": "a.py", "target": "foo", "replacement": "bar"}),
+        ];
+
+        for args in cases {
+            let parsed = tool("edit_file", args)?;
+            assert_eq!(
+                parsed,
+                Tool::EditFile {
+                    path: "a.py".to_string(),
+                    old_string: "foo".to_string(),
+                    new_string: "bar".to_string(),
+                    replace_all: false,
+                }
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn expected_arguments_covers_every_registered_tool() {
+        for (name, _) in TOOL_PARSERS {
+            assert!(
+                expected_arguments(name).is_some(),
+                "missing expected_arguments entry for {name}"
+            );
+        }
+        assert!(expected_arguments("unknown_tool").is_none());
     }
 }

@@ -349,8 +349,8 @@ fn ensure_not_long_overwrite(cwd: &Path, path: &str) -> Result<()> {
 
     ensure!(
         lines <= MAX_OVERWRITE_LINES,
-        "{path} already has {lines} lines, so write_file will not overwrite it: change it with \
-         edit_file, one edit per change, or write the new version to a new file"
+        "{path} already has {lines} lines (limit {MAX_OVERWRITE_LINES}), so write_file will not \
+         overwrite it: change it with edit_file, one targeted edit per change"
     );
 
     Ok(())
@@ -767,9 +767,12 @@ mod tests {
         let mut files = FileLog::default();
         let mut confirmer = FixedConfirmer::new(true);
         let chapter: String = (1..=600).map(|line| format!("line {line}\n")).collect();
+        let medium: String = (1..=300).map(|line| format!("line {line}\n")).collect();
         std::fs::write(root.join("chapter.md"), &chapter)?;
+        std::fs::write(root.join("medium.md"), &medium)?;
         std::fs::write(root.join("short.md"), "one\ntwo\n")?;
         files.saw(&root, "chapter.md");
+        files.saw(&root, "medium.md");
         files.saw(&root, "short.md");
         let write = |path: &str| Tool::WriteFile {
             path: path.to_string(),
@@ -777,12 +780,19 @@ mod tests {
         };
 
         let refused = run(&config, write("chapter.md"), &mut files, &mut confirmer).await;
+        run(&config, write("medium.md"), &mut files, &mut confirmer).await?;
         run(&config, write("short.md"), &mut files, &mut confirmer).await?;
 
         let prompt_rule = format!("files longer than {MAX_OVERWRITE_LINES} lines are refused");
         assert!(crate::constants::agent::NATIVE_SYSTEM_PROMPT.contains(&prompt_rule));
-        assert!(format!("{refused:?}").contains("already has 600 lines"));
+        let refused_msg = format!("{refused:?}");
+        assert!(refused_msg.contains("already has 600 lines"));
+        assert!(!refused_msg.contains("new file"));
         assert_eq!(std::fs::read_to_string(root.join("chapter.md"))?, chapter);
+        assert_eq!(
+            std::fs::read_to_string(root.join("medium.md"))?,
+            "# Shorter\n"
+        );
         assert_eq!(
             std::fs::read_to_string(root.join("short.md"))?,
             "# Shorter\n"
