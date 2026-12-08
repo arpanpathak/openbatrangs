@@ -27,15 +27,16 @@ use super::quality::{FinishGate, command_succeeded};
 use super::repeats::RepeatGuard;
 use super::research::task_with_documentation;
 use super::runaway::ends_in_a_loop;
-use super::tool::{Tool, ToolCall, expected_arguments, strip_code_fence};
+use super::tool::{Tool, ToolCall, ToolName, strip_code_fence};
 use super::{
     AgentConfig, AgentEvent, Confirmer, HistorySink, LoopKind, Reporter, RunContinuation, TextKind,
     earlier_turns_section, effective_context, ensure_workspace_exists,
 };
 use crate::constants::agent::{
     BROKEN_CALL_NOTE, CHARS_PER_TOKEN, CONTEXT_RESERVE_TOKENS, CUT_REPLY_NOTE, EMPTY_TURN_NUDGE,
-    MAX_OUTPUT_TOKENS, MIN_OUTPUT_TOKENS, MIN_TOOL_RESULT_CHARS, NATIVE_SYSTEM_PROMPT,
-    PROMISE_NOTE, PROMISE_PHRASES, RUNAWAY_NOTE, TOOL_CHOICE_AUTO, TOOL_CHOICE_REQUIRED,
+    MAX_OUTPUT_TOKENS, MAX_OVERWRITE_LINES, MIN_OUTPUT_TOKENS, MIN_TOOL_RESULT_CHARS,
+    NATIVE_SYSTEM_PROMPT, PROMISE_NOTE, PROMISE_PHRASES, RUNAWAY_NOTE, TOOL_CHOICE_AUTO,
+    TOOL_CHOICE_REQUIRED,
 };
 use crate::ollama::{Delta, OllamaClient, ToolCallDelta};
 use crate::sampling::Sampling;
@@ -1128,14 +1129,9 @@ fn add_once(files: &mut Vec<String>, path: String) {
     }
 }
 
-/// The file an invocation writes, when it is a `write_file` or `edit_file` call.
+/// The file an invocation writes, when it is a file-mutating tool call.
 fn written_path(call: &Invocation) -> Option<String> {
-    let is_file_writer = matches!(
-        call.name.as_str(),
-        "write_file" | "append_file" | "edit_file"
-    );
-
-    if !is_file_writer {
+    if !ToolName::parse(&call.name).is_some_and(ToolName::mutates_file) {
         return None;
     }
 
@@ -1186,8 +1182,7 @@ fn identified_calls(calls: Vec<Invocation>, step: usize) -> Vec<Invocation> {
 
 /// Actionable error message for a rejected tool call: states what failed,
 /// what argument keys the model sent, the expected parameter signature, and
-/// a targeted hint when `edit_file` was called with `content` instead of
-/// `old_string`/`new_string`.
+/// any tool-specific recovery hint from [`ToolName::rejection_hint`].
 fn rejection_feedback(call: &Invocation, error: &anyhow::Error) -> String {
     let mut message = format!("Error: {error}.");
     let sent_keys = sent_argument_keys(&call.arguments);
@@ -1196,17 +1191,17 @@ fn rejection_feedback(call: &Invocation, error: &anyhow::Error) -> String {
         message.push_str(&format!(" You sent keys: {}.", sent_keys.join(", ")));
     }
 
-    if let Some(expected) = expected_arguments(&call.name) {
+    if let Some(tool) = ToolName::parse(&call.name) {
         message.push_str(&format!(
-            " Expected arguments for {}: {expected}.",
-            call.name
+            " Expected arguments for {}: {}.",
+            call.name,
+            tool.expected_arguments()
         ));
-    }
 
-    if call.name == "edit_file" && sent_keys.iter().any(|key| key == "content") {
-        message.push_str(
-            " If you want to rewrite the whole file, call write_file instead of edit_file.",
-        );
+        if let Some(hint) = tool.rejection_hint(&sent_keys) {
+            message.push(' ');
+            message.push_str(hint);
+        }
     }
 
     message
@@ -1546,7 +1541,9 @@ pub(crate) fn tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "write_file",
-                "description": "Create a new file, or rewrite an existing file up to 500 lines that you have read or created in this run (files longer than 500 lines must be changed with edit_file). For files longer than about 300 lines, write in parts: write_file with the first part, then append_file with each next part. Parent directories are created as needed.",
+                "description": format!(
+                    "Create a new file, or rewrite an existing file up to {MAX_OVERWRITE_LINES} lines that you have read or created in this run (files longer than {MAX_OVERWRITE_LINES} lines must be changed with edit_file). For files longer than about 300 lines, write in parts: write_file with the first part, then append_file with each next part. Parent directories are created as needed."
+                ),
                 "parameters": {
                     "type": "object",
                     "properties": {

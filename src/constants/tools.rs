@@ -70,6 +70,26 @@ pub const MAX_TOOL_OUTPUT: usize = 20_000;
 /// Most lines of the file shown when an edit's `old_string` is not found.
 pub const MAX_CLOSEST_LINES: usize = 40;
 
+/// Maximum number of leading lines before `old_string` for an edit to count as
+/// a top-of-file prefix swap when checking for accidental full-file duplication.
+pub const DUPLICATE_EDIT_MAX_PREFIX_LINES: usize = 5;
+
+/// Minimum file length, in lines, before checking whether a prefix-swap edit
+/// duplicates the untouched bottom of the file.
+pub const DUPLICATE_EDIT_MIN_FILE_LINES: usize = 20;
+
+/// Maximum fraction (`1 / N`) of the file that `old_string` may span for a
+/// prefix-swap check to trigger.
+pub const DUPLICATE_EDIT_OLD_DIVISOR: usize = 4;
+
+/// Minimum fraction (`1 / N`) of the file that `new_string` must span for a
+/// prefix-swap check to trigger.
+pub const DUPLICATE_EDIT_NEW_DIVISOR: usize = 2;
+
+/// Number of trailing non-empty lines from the untouched tail that must all
+/// reappear in `new_string` to flag an accidental full-file duplication.
+pub const DUPLICATE_EDIT_ENDING_LINES: usize = 3;
+
 /// Minimum shell timeout in seconds (avoids instant timeout bugs).
 pub const MIN_COMMAND_TIMEOUT_SECONDS: u64 = 1;
 

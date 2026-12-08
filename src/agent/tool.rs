@@ -127,6 +127,116 @@ pub struct Question {
     pub is_multiple: bool,
 }
 
+/// Typed name of every tool the agent may call.
+///
+/// Parsing the model's raw tool name into [`ToolName`] once keeps dispatch,
+/// argument validation, and rejection diagnostics exhaustive instead of
+/// matching on string literals in multiple places.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ToolName {
+    /// `list_files`
+    ListFiles,
+    /// `read_file`
+    ReadFile,
+    /// `grep_files`
+    GrepFiles,
+    /// `web_search`
+    WebSearch,
+    /// `web_read`
+    WebRead,
+    /// `write_file`
+    WriteFile,
+    /// `append_file`
+    AppendFile,
+    /// `edit_file`
+    EditFile,
+    /// `run_command`
+    RunCommand,
+    /// `finish`
+    Finish,
+    /// `ask_user`
+    AskUser,
+}
+
+impl ToolName {
+    /// Parse a wire tool name into a typed [`ToolName`], or `None` if unknown.
+    pub(super) fn parse(name: &str) -> Option<Self> {
+        match name {
+            "list_files" => Some(Self::ListFiles),
+            "read_file" => Some(Self::ReadFile),
+            "grep_files" => Some(Self::GrepFiles),
+            "web_search" => Some(Self::WebSearch),
+            "web_read" => Some(Self::WebRead),
+            "write_file" => Some(Self::WriteFile),
+            "append_file" => Some(Self::AppendFile),
+            "edit_file" => Some(Self::EditFile),
+            "run_command" => Some(Self::RunCommand),
+            "finish" => Some(Self::Finish),
+            "ask_user" => Some(Self::AskUser),
+            _ => None,
+        }
+    }
+
+    /// Parse `args` into the corresponding [`Tool`] variant.
+    fn parse_arguments(self, args: &Value) -> Result<Tool> {
+        match self {
+            Self::ListFiles => list_files_tool(args),
+            Self::ReadFile => read_file_tool(args),
+            Self::GrepFiles => grep_files_tool(args),
+            Self::WebSearch => web_search_tool(args),
+            Self::WebRead => web_read_tool(args),
+            Self::WriteFile => write_file_tool(args),
+            Self::AppendFile => append_file_tool(args),
+            Self::EditFile => edit_file_tool(args),
+            Self::RunCommand => run_command_tool(args),
+            Self::Finish => finish_tool(args),
+            Self::AskUser => ask_user_tool(args),
+        }
+    }
+
+    /// Expected argument summary shown when a call to this tool is rejected.
+    pub(super) fn expected_arguments(self) -> &'static str {
+        match self {
+            Self::ListFiles => "optional: path",
+            Self::ReadFile => "path (optional: offset, limit, max_chars)",
+            Self::GrepFiles => "pattern (optional: path, max_results)",
+            Self::WebSearch => "query",
+            Self::WebRead => "url",
+            Self::WriteFile => "path, content",
+            Self::AppendFile => "path, content",
+            Self::EditFile => "path, old_string, new_string (optional: replace_all)",
+            Self::RunCommand => "command",
+            Self::Finish => "optional: summary",
+            Self::AskUser => "question (optional: options, multiple)",
+        }
+    }
+
+    /// Extra recovery hint when a call to this tool is rejected with `sent_keys`.
+    pub(super) fn rejection_hint(self, sent_keys: &[String]) -> Option<&'static str> {
+        match self {
+            Self::EditFile if sent_keys.iter().any(|key| key == "content") => {
+                Some("If you want to rewrite the whole file, call write_file instead of edit_file.")
+            }
+            Self::ListFiles
+            | Self::ReadFile
+            | Self::GrepFiles
+            | Self::WebSearch
+            | Self::WebRead
+            | Self::WriteFile
+            | Self::AppendFile
+            | Self::EditFile
+            | Self::RunCommand
+            | Self::Finish
+            | Self::AskUser => None,
+        }
+    }
+
+    /// Whether this tool writes, appends to, or edits a workspace file.
+    pub(super) fn mutates_file(self) -> bool {
+        matches!(self, Self::WriteFile | Self::AppendFile | Self::EditFile)
+    }
+}
+
 impl Tool {
     /// Convert a raw [`ToolCall`] into a typed [`Tool`], validating arguments.
     ///
@@ -139,16 +249,11 @@ impl Tool {
     /// A typed [`Tool`], or an error when the tool name is unknown or an
     /// argument has the wrong type.
     pub(super) fn from_call(call: ToolCall) -> Result<Self> {
-        let parser = TOOL_PARSERS
-            .iter()
-            .find(|(name, _)| *name == call.name)
-            .map(|(_, parser)| parser);
-
-        let Some(parse) = parser else {
+        let Some(name) = ToolName::parse(&call.name) else {
             bail!("unknown tool: {}", call.name);
         };
 
-        parse(&call.arguments)
+        name.parse_arguments(&call.arguments)
     }
 
     /// Human-readable one-line description shown before the tool executes.
@@ -168,24 +273,6 @@ impl Tool {
         }
     }
 }
-
-/// Builds one [`Tool`] variant from the call's JSON arguments.
-type ToolParser = fn(&Value) -> Result<Tool>;
-
-/// The parser for each tool name the model may call.
-const TOOL_PARSERS: [(&str, ToolParser); 11] = [
-    ("list_files", list_files_tool),
-    ("read_file", read_file_tool),
-    ("grep_files", grep_files_tool),
-    ("web_search", web_search_tool),
-    ("web_read", web_read_tool),
-    ("write_file", write_file_tool),
-    ("append_file", append_file_tool),
-    ("edit_file", edit_file_tool),
-    ("run_command", run_command_tool),
-    ("finish", finish_tool),
-    ("ask_user", ask_user_tool),
-];
 
 /// `list_files`: the directory defaults to the workspace root.
 fn list_files_tool(args: &Value) -> Result<Tool> {
@@ -418,25 +505,6 @@ const NEW_STRING_ALIASES: [&str; 6] = [
     "replacement",
     "replace_with",
 ];
-
-/// Expected argument summary for each tool, shown when a call is rejected so
-/// the model can fix the parameter names on its next step.
-pub(super) fn expected_arguments(tool_name: &str) -> Option<&'static str> {
-    match tool_name {
-        "list_files" => Some("optional: path"),
-        "read_file" => Some("path (optional: offset, limit, max_chars)"),
-        "grep_files" => Some("pattern (optional: path, max_results)"),
-        "web_search" => Some("query"),
-        "web_read" => Some("url"),
-        "write_file" => Some("path, content"),
-        "append_file" => Some("path, content"),
-        "edit_file" => Some("path, old_string, new_string (optional: replace_all)"),
-        "run_command" => Some("command"),
-        "ask_user" => Some("question (optional: options, multiple)"),
-        "finish" => Some("optional: summary"),
-        _ => None,
-    }
-}
 
 /// Read the path argument under `path` or one of the names models commonly
 /// use instead, so a `file_path` from the model does not fail the call.
@@ -819,13 +887,33 @@ mod tests {
     }
 
     #[test]
-    fn expected_arguments_covers_every_registered_tool() {
-        for (name, _) in TOOL_PARSERS {
-            assert!(
-                expected_arguments(name).is_some(),
-                "missing expected_arguments entry for {name}"
-            );
+    fn tool_name_parses_every_known_tool_and_reports_file_mutators() {
+        let mutators = ["write_file", "append_file", "edit_file"];
+        let read_only = [
+            "list_files",
+            "read_file",
+            "grep_files",
+            "web_search",
+            "web_read",
+            "run_command",
+            "finish",
+            "ask_user",
+        ];
+
+        for name in mutators {
+            let parsed = ToolName::parse(name);
+            assert!(parsed.is_some(), "missing ToolName for {name}");
+            assert!(parsed.is_some_and(ToolName::mutates_file));
+            assert!(!parsed.map_or("", ToolName::expected_arguments).is_empty());
         }
-        assert!(expected_arguments("unknown_tool").is_none());
+
+        for name in read_only {
+            let parsed = ToolName::parse(name);
+            assert!(parsed.is_some(), "missing ToolName for {name}");
+            assert!(!parsed.is_some_and(ToolName::mutates_file));
+            assert!(!parsed.map_or("", ToolName::expected_arguments).is_empty());
+        }
+
+        assert_eq!(ToolName::parse("unknown_tool"), None);
     }
 }

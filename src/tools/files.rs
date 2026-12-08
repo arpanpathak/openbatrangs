@@ -12,9 +12,11 @@
 
 use super::path::{canonical_root, ensure_canonical_within_root, resolve_in_root};
 use super::text::{truncate, truncate_to};
+use crate::constants::agent::MAX_OVERWRITE_LINES;
 use crate::constants::tools::{
-    BINARY_SNIFF_BYTES, GREP_MAX_DEPTH, MAX_CLOSEST_LINES, MAX_LISTED_FILES, SKIPPED_DIRS,
-    SKIPPED_ROOT_DIRS,
+    BINARY_SNIFF_BYTES, DUPLICATE_EDIT_ENDING_LINES, DUPLICATE_EDIT_MAX_PREFIX_LINES,
+    DUPLICATE_EDIT_MIN_FILE_LINES, DUPLICATE_EDIT_NEW_DIVISOR, DUPLICATE_EDIT_OLD_DIVISOR,
+    GREP_MAX_DEPTH, MAX_CLOSEST_LINES, MAX_LISTED_FILES, SKIPPED_DIRS, SKIPPED_ROOT_DIRS,
 };
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
@@ -552,8 +554,8 @@ fn refuse_duplicate_document(
         bail!(
             "refusing edit_file on {path}: old_string matches only part of the file while \
              new_string looks like a full-file replacement, which would leave duplicate old \
-             lines at the bottom. Use write_file for a full rewrite (up to 500 lines), or put \
-             only the changed section in old_string and new_string."
+             lines at the bottom. Use write_file for a full rewrite (up to {MAX_OVERWRITE_LINES} \
+             lines), or put only the changed section in old_string and new_string."
         );
     }
 
@@ -592,10 +594,10 @@ fn duplicates_file_ending(
     let old_lines = old_string.lines().count();
     let new_lines = new_string.lines().count();
 
-    if prefix_lines > 5
-        || total_lines < 20
-        || old_lines * 4 > total_lines
-        || new_lines * 2 < total_lines
+    if prefix_lines > DUPLICATE_EDIT_MAX_PREFIX_LINES
+        || total_lines < DUPLICATE_EDIT_MIN_FILE_LINES
+        || old_lines * DUPLICATE_EDIT_OLD_DIVISOR > total_lines
+        || new_lines * DUPLICATE_EDIT_NEW_DIVISOR < total_lines
     {
         return false;
     }
@@ -605,10 +607,10 @@ fn duplicates_file_ending(
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .rev()
-        .take(3)
+        .take(DUPLICATE_EDIT_ENDING_LINES)
         .collect();
 
-    if tail_ending.len() < 3 {
+    if tail_ending.len() < DUPLICATE_EDIT_ENDING_LINES {
         return false;
     }
 
