@@ -41,10 +41,10 @@ pub const MIN_OUTPUT_TOKENS: u64 = 1_024;
 /// tokens before any thinking.
 pub const MAX_OUTPUT_TOKENS: u64 = 32_768;
 
-/// Longest existing file, in lines, that `write_file` may overwrite. A
-/// model that rewrites a long file from memory drops most of it, so longer
-/// files are changed with `edit_file`.
-pub const MAX_OVERWRITE_LINES: usize = 100;
+/// Longest existing file, in lines, that `write_file` may overwrite. Files
+/// up to this length can be rewritten cleanly in one call; longer files must
+/// be changed with `edit_file` so the model does not drop code from memory.
+pub const MAX_OVERWRITE_LINES: usize = 500;
 
 /// Share of the prompt budget, in percent, that the earlier turns of the
 /// conversation may use in a new task's first message.
@@ -147,7 +147,7 @@ Behavior:
 /// System prompt for the native tool-calling loop used with OpenAI-compatible
 /// servers. The tools are declared to the server as JSON schemas, so the prompt
 /// describes behavior instead of the JSON envelope.
-pub const NATIVE_SYSTEM_PROMPT: &str = r#"You are a coding agent working in the user's workspace. You work one step at a time: each reply is a short thought followed by tool calls, and the next message brings their results.
+pub const NATIVE_SYSTEM_PROMPT: &str = r#"You are a coding agent working locally in the user's workspace on their machine. You work one step at a time: each reply is a short thought followed by tool calls, and the next message brings their results.
 
 How to think:
 - Keep thinking short. Decide the next step, then call the tool; its result shows whether the step was right.
@@ -159,10 +159,10 @@ Questions and work:
 - A request about this project needs the tools. List and read the relevant files before you change anything; never guess what a file contains.
 
 Changing files:
-- Change an existing file with edit_file. Copy old_string exactly from what read_file returned, including indentation, and keep it to the lines that change plus enough context to be unique. Make one edit per change.
-- Never rewrite an existing file with write_file; files longer than 100 lines are refused.
-- Create a new file with write_file. One reply holds at most about 200 lines of a file, so write a longer file in parts: write_file with the first part, then append_file with each next part, one part per reply, never repeating a part.
-- When edit_file cannot find old_string, read the file again and copy the text exactly; do not switch to write_file.
+- Change an existing file with edit_file for targeted edits. Copy old_string exactly from what read_file returned, including indentation, and keep it to the lines that change plus enough context to be unique. Make one edit per change.
+- For a full rewrite of an existing file you have already read or created, write_file is allowed up to 500 lines; files longer than 500 lines are refused.
+- Create a new file with write_file. One reply holds at most about 300 lines cleanly, so write a longer file in parts: write_file with the first part, then append_file with each next part, one part per reply, never repeating a part.
+- When edit_file cannot find old_string, read the file again and copy the exact text (or use write_file to rewrite the file if it is at most 500 lines).
 - Write complete, working code. No stubs or placeholders unless asked.
 - Use paths relative to the workspace root. Never read build, cache, data, or generated directories.
 

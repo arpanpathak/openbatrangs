@@ -12,9 +12,11 @@
 
 use super::path::{canonical_root, ensure_canonical_within_root, resolve_in_root};
 use super::text::{truncate, truncate_to};
+use crate::constants::agent::MAX_OVERWRITE_LINES;
 use crate::constants::tools::{
-    BINARY_SNIFF_BYTES, GREP_MAX_DEPTH, MAX_CLOSEST_LINES, MAX_LISTED_FILES, SKIPPED_DIRS,
-    SKIPPED_ROOT_DIRS,
+    BINARY_SNIFF_BYTES, DUPLICATE_EDIT_ENDING_LINES, DUPLICATE_EDIT_MAX_PREFIX_LINES,
+    DUPLICATE_EDIT_MIN_FILE_LINES, DUPLICATE_EDIT_NEW_DIVISOR, DUPLICATE_EDIT_OLD_DIVISOR,
+    GREP_MAX_DEPTH, MAX_CLOSEST_LINES, MAX_LISTED_FILES, SKIPPED_DIRS, SKIPPED_ROOT_DIRS,
 };
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
@@ -429,6 +431,7 @@ pub(crate) fn edit_file(
     let (old_string, new_string) = with_file_line_endings(&content, old_string, new_string);
     refuse_applied_edit(&content, &old_string, &new_string, path)?;
     let replacements = replacement_count(&content, &old_string, path, replace_all)?;
+    refuse_duplicate_document(&content, &old_string, &new_string, path, replace_all)?;
 
     let updated = replaced_text(&content, &old_string, &new_string, replace_all);
     fs::write(&file, updated).with_context(|| format!("failed to write {}", file.display()))?;
@@ -524,6 +527,102 @@ fn refuse_applied_edit(
     );
 
     Ok(())
+}
+
+/// An error when `edit_file` matches only a short prefix near the start of a
+/// file while `new_string` looks like a complete replacement document, which
+/// would leave the old body duplicated at the bottom of the file.
+fn refuse_duplicate_document(
+    content: &str,
+    old_string: &str,
+    new_string: &str,
+    path: &str,
+    replace_all: bool,
+) -> Result<()> {
+    if replace_all {
+        return Ok(());
+    }
+
+    let Some(start) = content.find(old_string) else {
+        return Ok(());
+    };
+    let tail = &content[start + old_string.len()..];
+
+    if duplicates_root_closing_tag(content, tail, new_string)
+        || duplicates_file_ending(content, start, old_string, new_string, tail)
+    {
+        bail!(
+            "refusing edit_file on {path}: old_string matches only part of the file while \
+             new_string looks like a full-file replacement, which would leave duplicate old \
+             lines at the bottom. Use write_file for a full rewrite (up to {MAX_OVERWRITE_LINES} \
+             lines), or put only the changed section in old_string and new_string."
+        );
+    }
+
+    Ok(())
+}
+
+/// Whether `new_string` introduces a document-root closing tag (`</html>`, or
+/// `</svg>` in a standalone SVG document) that still remains in `tail`, which
+/// would concatenate two whole documents in one file.
+fn duplicates_root_closing_tag(content: &str, tail: &str, new_string: &str) -> bool {
+    let tail_lower = tail.to_ascii_lowercase();
+    let new_lower = new_string.to_ascii_lowercase();
+
+    if tail_lower.contains("</html>") && new_lower.contains("</html>") {
+        return true;
+    }
+
+    let is_standalone_svg = !content.to_ascii_lowercase().contains("<html")
+        && (content.trim_start().starts_with("<svg") || content.trim_start().starts_with("<?xml"));
+
+    is_standalone_svg && tail_lower.contains("</svg>") && new_lower.contains("</svg>")
+}
+
+/// Whether a small top-of-file `old_string` is being replaced by a large
+/// `new_string` that repeats the file's final non-empty lines while those same
+/// lines remain untouched in `tail`.
+fn duplicates_file_ending(
+    content: &str,
+    start: usize,
+    old_string: &str,
+    new_string: &str,
+    tail: &str,
+) -> bool {
+    let prefix_lines = content[..start].lines().count();
+    let total_lines = content.lines().count();
+    let old_lines = old_string.lines().count();
+    let new_lines = new_string.lines().count();
+
+    if prefix_lines > DUPLICATE_EDIT_MAX_PREFIX_LINES
+        || total_lines < DUPLICATE_EDIT_MIN_FILE_LINES
+        || old_lines * DUPLICATE_EDIT_OLD_DIVISOR > total_lines
+        || new_lines * DUPLICATE_EDIT_NEW_DIVISOR < total_lines
+    {
+        return false;
+    }
+
+    let tail_ending: Vec<&str> = tail
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .rev()
+        .take(DUPLICATE_EDIT_ENDING_LINES)
+        .collect();
+
+    if tail_ending.len() < DUPLICATE_EDIT_ENDING_LINES {
+        return false;
+    }
+
+    let new_trimmed: Vec<&str> = new_string
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    tail_ending
+        .iter()
+        .all(|ending_line| new_trimmed.contains(ending_line))
 }
 
 /// The error for an `old_string` that `content` does not hold: the closest
@@ -1567,6 +1666,77 @@ mod tests {
             "expected src/ prefix, got: {first}"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn edit_file_refuses_prefix_swap_that_duplicates_html_document() -> Result<()> {
+        let root = temp_dir();
+        let original = "<!DOCTYPE html>\n<html>\n<body>\n<h1>Old</h1>\n</body>\n</html>\n";
+        fs::write(root.join("index.html"), original)?;
+
+        let err = edit_file(
+            &root,
+            "index.html",
+            "<!DOCTYPE html>\n<html>",
+            "<!DOCTYPE html>\n<html>\n<body>\n<h1>New</h1>\n</body>\n</html>",
+            false,
+        );
+
+        assert!(err.is_err());
+        assert!(format!("{err:?}").contains("duplicate old lines"));
+        assert_eq!(fs::read_to_string(root.join("index.html"))?, original);
+
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn edit_file_allows_inline_svg_edits_inside_html_with_other_svgs() -> Result<()> {
+        let root = temp_dir();
+        let original = "<!DOCTYPE html>\n<html><body>\n<svg id=\"a\"><rect/></svg>\n<svg id=\"b\"><circle/></svg>\n</body></html>\n";
+        fs::write(root.join("index.html"), original)?;
+
+        edit_file(
+            &root,
+            "index.html",
+            "<svg id=\"a\"><rect/></svg>",
+            "<svg id=\"a\"><rect fill=\"red\"/></svg>",
+            false,
+        )?;
+
+        let updated = fs::read_to_string(root.join("index.html"))?;
+        assert!(updated.contains("fill=\"red\""));
+        assert!(updated.contains("<svg id=\"b\">"));
+
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn edit_file_refuses_prefix_swap_that_duplicates_script_ending() -> Result<()> {
+        let root = temp_dir();
+        let mut original = String::from("import math\nimport sys\n");
+        for idx in 1..=25 {
+            original.push_str(&format!("def helper_{idx}():\n    return {idx}\n"));
+        }
+        original
+            .push_str("def main():\n    print('done')\n\nif __name__ == '__main__':\n    main()\n");
+        fs::write(root.join("gen.py"), &original)?;
+
+        let err = edit_file(
+            &root,
+            "gen.py",
+            "import math\nimport sys",
+            &original.replace("return 1", "return 99"),
+            false,
+        );
+
+        assert!(err.is_err());
+        assert!(format!("{err:?}").contains("duplicate old lines"));
+        assert_eq!(fs::read_to_string(root.join("gen.py"))?, original);
+
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 }
