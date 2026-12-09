@@ -1575,9 +1575,9 @@ pub(crate) fn tools_schema() -> Value {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string", "description": "File path relative to the workspace root." },
-                        "content": { "type": "string", "description": "Complete file contents." }
+                        "text": { "type": "string", "description": "Complete file contents." }
                     },
-                    "required": ["path", "content"]
+                    "required": ["path", "text"]
                 }
             }
         },
@@ -1590,9 +1590,9 @@ pub(crate) fn tools_schema() -> Value {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string", "description": "File path relative to the workspace root." },
-                        "content": { "type": "string", "description": "Text to add at the end of the file." }
+                        "text": { "type": "string", "description": "Text to add at the end of the file." }
                     },
-                    "required": ["path", "content"]
+                    "required": ["path", "text"]
                 }
             }
         },
@@ -1604,12 +1604,12 @@ pub(crate) fn tools_schema() -> Value {
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string", "description": "File path relative to the workspace root." },
+                        "file_path": { "type": "string", "description": "File path relative to the workspace root." },
                         "old_string": { "type": "string", "description": "Exact text to find; must be unique unless replace_all is true." },
                         "new_string": { "type": "string", "description": "Replacement text." },
                         "replace_all": { "type": "boolean", "description": "Replace every occurrence instead of requiring a unique match." }
                     },
-                    "required": ["path", "old_string", "new_string"]
+                    "required": ["file_path", "old_string", "new_string"]
                 }
             }
         },
@@ -2249,6 +2249,32 @@ mod tests {
             "finish",
         ] {
             assert!(names.contains(&name), "{name} is missing");
+        }
+    }
+
+    #[test]
+    fn file_mutator_schemas_sort_path_first_alphabetically() {
+        let schema = tools_schema();
+        let tools = schema.as_array().expect("tools array");
+
+        for (tool_name, expected_first) in [
+            ("write_file", "path"),
+            ("append_file", "path"),
+            ("edit_file", "file_path"),
+        ] {
+            let properties = tools
+                .iter()
+                .find(|tool| tool.pointer("/function/name").and_then(Value::as_str) == Some(tool_name))
+                .and_then(|tool| tool.pointer("/function/parameters/properties"))
+                .and_then(Value::as_object)
+                .unwrap_or_else(|| panic!("{tool_name} properties missing"));
+            let mut keys: Vec<&str> = properties.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys.first().copied(),
+                Some(expected_first),
+                "{tool_name} should sort its path parameter first alphabetically, got {keys:?}"
+            );
         }
     }
 
@@ -3353,7 +3379,9 @@ mod tests {
 
         assert!(message.contains("edit_file requires 'old_string'"));
         assert!(message.contains("You sent keys: content, path."));
-        assert!(message.contains("Expected arguments for edit_file: path, old_string, new_string"));
+        assert!(
+            message.contains("Expected arguments for edit_file: file_path, old_string, new_string")
+        );
         assert!(message.contains("call write_file instead of edit_file"));
     }
 
@@ -3393,7 +3421,7 @@ mod tests {
         let message = rejection_feedback(&call, &error);
 
         assert!(message.contains("You sent keys: content."));
-        assert!(message.contains("Put 'path' first before 'content'"));
+        assert!(message.contains("Put 'path' first before 'text'"));
         assert!(message.contains("run_command"));
     }
 

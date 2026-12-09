@@ -68,7 +68,7 @@ digest() {
 
 # Compare the download with its line in the release's SHA256SUMS.
 verify() {
-  expected="$(curl -fsSL "${BASE_URL}/SHA256SUMS" | grep "openbatrangs-$2\$" | cut -d' ' -f1)"
+  expected="$(curl -fsSL --connect-timeout 15 --max-time 30 --retry 3 --retry-delay 2 "${BASE_URL}/SHA256SUMS" | grep "openbatrangs-$2\$" | cut -d' ' -f1)"
   [ -n "${expected}" ] || fail "SHA256SUMS has no entry for openbatrangs-$2"
 
   actual="$(digest "$1")"
@@ -79,20 +79,32 @@ command -v curl >/dev/null 2>&1 || fail "curl is required"
 
 TARGET="$(target)"
 BIN_DIR="$(install_dir)"
-TMP_BIN="$(mktemp)"
+mkdir -p "${BIN_DIR}"
+TMP_BIN="$(mktemp "${BIN_DIR}/.openbatrangs.XXXXXX")"
 trap 'rm -f "${TMP_BIN}"' EXIT HUP INT TERM
 
+if [ -t 2 ]; then
+  CURL_PROGRESS="--progress-bar"
+else
+  CURL_PROGRESS="-sS"
+fi
+
 step "Downloading openbatrangs for ${TARGET}"
-curl -fsSL -o "${TMP_BIN}" "${BASE_URL}/openbatrangs-${TARGET}" ||
+curl -fL ${CURL_PROGRESS} \
+  --connect-timeout 15 \
+  --speed-time 20 \
+  --speed-limit 10240 \
+  --retry 3 \
+  --retry-delay 2 \
+  -o "${TMP_BIN}" "${BASE_URL}/openbatrangs-${TARGET}" ||
   fail "download failed from ${BASE_URL}"
 
 step "Verifying the SHA-256 checksum"
 verify "${TMP_BIN}" "${TARGET}"
 
 step "Installing to ${BIN_DIR}/openbatrangs"
-mkdir -p "${BIN_DIR}"
 chmod 755 "${TMP_BIN}"
-mv "${TMP_BIN}" "${BIN_DIR}/openbatrangs"
+mv -f "${TMP_BIN}" "${BIN_DIR}/openbatrangs"
 trap - EXIT HUP INT TERM
 
 case ":${PATH}:" in
