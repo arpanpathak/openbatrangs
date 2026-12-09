@@ -162,6 +162,20 @@ setup_vllm() {
     fi
 }
 
+configure_default_provider() {
+    local cfg_dir="${HOME}/.config/openbatrangs"
+    local cfg_file="${cfg_dir}/config.toml"
+    if [ ! -f "${cfg_file}" ]; then
+        mkdir -p "${cfg_dir}"
+        cat > "${cfg_file}" <<EOF
+[colab-vllm]
+url = "${VLLM_SERVER}"
+EOF
+        chmod 600 "${cfg_file}"
+        bold "Saved default vLLM provider to ${cfg_file} (plain 'openbatrangs --no-sandbox' now connects automatically)"
+    fi
+}
+
 prepare_project() {
     if [ -d "${PROJECT}" ]; then
         bold "Using existing workspace: ${PROJECT}"
@@ -183,6 +197,7 @@ EOF
 
 detect_gpu_profile
 install_openbatrangs
+configure_default_provider
 setup_vllm
 prepare_project
 cd "${PROJECT}"
