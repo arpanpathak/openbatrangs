@@ -1975,16 +1975,17 @@ fn send_answer(pending: PendingConfirmation, answer: bool) {
 }
 
 /// Status line shown while a tool call's arguments are streaming from the
-/// model, e.g. `🔧 drafting write_file (4.2 KB)`.
+/// model, e.g. `drafting write_file (4.2 KB)`. Pure ASCII avoids wide-emoji
+/// cursor drift in browser `tmux` terminals.
 fn format_drafting_action(name: &str, bytes: usize) -> String {
     let label = if name.is_empty() { "tool call" } else { name };
 
     if bytes < BYTES_PER_KIBIBYTE {
-        return format!("🔧 drafting {label} ({bytes} B)");
+        return format!("drafting {label} ({bytes} B)");
     }
 
     let kib = bytes as f64 / BYTES_PER_KIBIBYTE as f64;
-    format!("🔧 drafting {label} ({kib:.1} KB)")
+    format!("drafting {label} ({kib:.1} KB)")
 }
 
 /// Report a finished agent task to the event loop.
@@ -4222,7 +4223,7 @@ mod model_summary_tests {
             delta_chars: 120,
         });
 
-        assert_eq!(app.last_action, "🔧 drafting write_file (2.5 KB)");
+        assert_eq!(app.last_action, "drafting write_file (2.5 KB)");
         assert_eq!(app.stream_chars, 120);
     }
 }

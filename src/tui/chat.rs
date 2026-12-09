@@ -127,12 +127,7 @@ const MARKER_STYLES: &[(&str, Style)] = &[
         "🔧",
         Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
     ),
-    (
-        "💭",
-        Style::new()
-            .fg(Color::DarkGray)
-            .add_modifier(Modifier::ITALIC),
-    ),
+    ("💭", Style::new().fg(Color::DarkGray)),
     ("✅", Style::new().fg(Color::Green)),
     ("⚠️", Style::new().fg(Color::Yellow)),
     ("⛔", Style::new().fg(Color::Yellow)),

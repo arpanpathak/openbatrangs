@@ -586,12 +586,7 @@ fn thinking_rows(step: &Step, width: usize, highlight: bool, rows: &mut BlockRow
     let first_line = step.reasoning.trim().lines().next().unwrap_or_default();
     let line = vec![
         Span::raw(format!("  {} ", fold_arrow(step.is_thinking_open))),
-        Span::styled(
-            format!("💭 {first_line}"),
-            Style::new()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::ITALIC),
-        ),
+        Span::styled(format!("💭 {first_line}"), Style::new().fg(Color::DarkGray)),
     ];
     rows.push_fitted(line, width, Part::Thinking);
 
@@ -605,10 +600,13 @@ fn full_reasoning_rows(step: &Step, width: usize, highlight: bool, rows: &mut Bl
     }
 
     let room = width.saturating_sub(STEP_INDENT);
-    let italic = Style::new().add_modifier(Modifier::ITALIC);
+    // Avoid `Modifier::ITALIC` on reasoning blocks: `tmux`/`screen` (including
+    // Google Colab's browser terminal) maps italic (`\x1b[3m`) to reverse
+    // video, turning every line into solid white/yellow highlight blocks.
+    let muted = Style::new().fg(Color::DarkGray);
     let lines = markdown_lines(&step.reasoning, room, highlight)
         .into_iter()
-        .map(|line| line.patch_style(italic))
+        .map(|line| line.patch_style(muted))
         .collect();
 
     rows.push_indented(lines, STEP_INDENT, Part::Thinking);
