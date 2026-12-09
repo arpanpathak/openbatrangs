@@ -97,7 +97,7 @@ impl StatsTable {
             .unwrap_or(remote.fallback_name);
         let lines_before = self.rows.len() + self.notes.len();
         let notes = [
-            system.and_then(unified_memory_note),
+            system.and_then(system_note),
             stats.engine_load.as_ref().and_then(load_note),
             stats.loaded_models.as_deref().map(models_note),
         ];
@@ -252,13 +252,16 @@ fn aligned(text: &str, width: usize, column: usize) -> String {
 fn server_row(name: &str, system: &ServerSystem) -> MachineRow {
     let gpu = system.gpu.as_ref();
     let cpu = system.cpu.as_ref();
+    let power = system
+        .board_power_watts
+        .or_else(|| gpu.and_then(|gpu| gpu.power_watts));
 
     MachineRow {
         name: name.to_string(),
         figures: [
             gpu.and_then(|gpu| gpu.name.clone()),
             gpu.and_then(|gpu| gpu.utilization_percent).map(percent),
-            gpu.and_then(|gpu| gpu.power_watts).map(watts),
+            power.map(watts),
             gpu.and_then(|gpu| gpu.temperature_celsius).map(celsius),
             gpu.and_then(gpu_memory),
             cpu.and_then(|cpu| cpu.utilization_percent).map(percent),
@@ -277,12 +280,27 @@ fn gpu_memory(gpu: &ServerGpu) -> Option<String> {
     Some(format!("{used:.1}/{total:.1} GB"))
 }
 
-/// The note for a server GPU that shares its memory with the CPU, as on
-/// Jetson Thor.
-fn unified_memory_note(system: &ServerSystem) -> Option<String> {
-    let is_unified = system.gpu.as_ref()?.memory_is_unified?;
+/// The note under a server row: unified memory, GPU rail draw when total board
+/// power is shown in the power column, and the active power mode (e.g. `MAXN`).
+fn system_note(system: &ServerSystem) -> Option<String> {
+    let gpu = system.gpu.as_ref();
+    let unified = gpu
+        .and_then(|gpu| gpu.memory_is_unified)
+        .filter(|&is_unified| is_unified)
+        .map(|_| "memory shared with the CPU".to_string());
+    let gpu_rail = system
+        .board_power_watts
+        .and(gpu.and_then(|gpu| gpu.power_watts))
+        .map(|gpu_watts| format!("GPU {}", watts(gpu_watts)));
+    let mode = system
+        .power_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty())
+        .map(ToString::to_string);
+    let parts: Vec<String> = [unified, gpu_rail, mode].into_iter().flatten().collect();
 
-    is_unified.then(|| "memory shared with the CPU".to_string())
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 /// This machine's row: its GPU, and its RAM in the memory column.
@@ -433,6 +451,20 @@ mod tests {
         );
         assert_eq!(table.notes[0].text, "memory shared with the CPU");
         assert_eq!(table.rows[1].name, "local");
+    }
+
+    #[test]
+    fn the_thor_report_shows_board_power_gpu_rail_and_power_mode() {
+        let body = r#"{"host":"thor","board_power_watts":44.44,"power_mode":"MAXN","gpu":{"name":"NVIDIA Thor","utilization_percent":37.0,"memory_used_bytes":90194313216,"memory_total_bytes":131072000000,"memory_is_unified":true,"power_watts":17.09,"temperature_celsius":49.0},"cpu":{"utilization_percent":12.0,"cores":14}}"#;
+        let stats = ServerStats::from_bodies(Some(body), None, None);
+
+        let table = remote_table(Some(&stats));
+
+        assert_eq!(table.rows[0].figures[2], "44.4 W");
+        assert_eq!(
+            table.notes[0].text,
+            "memory shared with the CPU · GPU 17.1 W · MAXN"
+        );
     }
 
     #[test]

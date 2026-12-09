@@ -63,6 +63,12 @@ pub struct ServerSystem {
     pub gpu: Option<ServerGpu>,
     /// The server's CPU.
     pub cpu: Option<ServerCpu>,
+    /// Total board power draw in watts (e.g. summed INA3221 rails on Jetson Thor).
+    #[serde(default)]
+    pub board_power_watts: Option<f64>,
+    /// Active hardware power profile, such as `MAXN` on Jetson.
+    #[serde(default)]
+    pub power_mode: Option<String>,
 }
 
 /// The `gpu` object of `/v1/system`.
