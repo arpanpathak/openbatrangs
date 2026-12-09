@@ -208,4 +208,7 @@ if [ "${OPENBATRANGS_NO_TUI:-0}" = "1" ] || [ ! -e /dev/tty ]; then
 fi
 
 bold "Launching openBatarangs TUI -> ${SERVED_NAME} (vLLM)"
+# Colab's browser terminal runs inside tmux with TERM=screen, where italic
+# renders as reverse video; xterm-256color restores clean terminal rendering.
+export TERM="${OPENBATRANGS_TERM:-xterm-256color}"
 exec openbatrangs --no-sandbox --no-update-check --openai-url "${VLLM_SERVER}" --model "${SERVED_NAME}" < /dev/tty
