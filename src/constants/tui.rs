@@ -121,6 +121,9 @@ pub const MAX_SUGGESTION_ITEMS: usize = 6;
 /// Rough estimate of characters per token for local models.
 pub const CHARS_PER_TOKEN: f64 = 4.0;
 
+/// Bytes per kibibyte when formatting live tool-call streaming progress.
+pub const BYTES_PER_KIBIBYTE: usize = 1_024;
+
 /// Separator line length used before a user task in the TUI log.
 pub const CHAT_SEPARATOR_LENGTH: usize = 60;
 

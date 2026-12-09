@@ -39,9 +39,31 @@ pub(super) fn has_raw_call_marker(text: &str) -> bool {
 
 /// The tool name and the arguments of the first complete Gemma call in
 /// `text`; `None` when there is none, or it is cut off or does not parse.
+#[cfg(test)]
 pub(super) fn parse_gemma_call(text: &str) -> Option<(&str, Map<String, Value>)> {
-    let (_before, call) = text.split_once(CALL_START)?;
-    let (call, _after) = call.split_once(CALL_END)?;
+    parse_gemma_calls(text).into_iter().next()
+}
+
+/// Every complete Gemma tool call in `text`, in order. Stops when no further
+/// opening or closing marker remains; malformed calls are skipped.
+pub(super) fn parse_gemma_calls(mut text: &str) -> Vec<(&str, Map<String, Value>)> {
+    let mut calls = Vec::new();
+
+    while let Some((_before, rest)) = text.split_once(CALL_START) {
+        let Some((call, after)) = rest.split_once(CALL_END) else {
+            break;
+        };
+        if let Some(parsed) = parse_one_gemma_call(call) {
+            calls.push(parsed);
+        }
+        text = after;
+    }
+
+    calls
+}
+
+/// Parse the body between `<|tool_call>call:` and `<tool_call|>`.
+fn parse_one_gemma_call(call: &str) -> Option<(&str, Map<String, Value>)> {
     let brace = call.find('{')?;
     let (name, arguments) = call.split_at(brace);
     let arguments = serde_json::from_str(&as_json(arguments)?).ok()?;
@@ -125,5 +147,22 @@ mod tests {
         assert!(has_raw_call_marker("text <|tool_call>call:x{"));
         assert!(has_raw_call_marker("<tool_call>{\"name\": \"x\"}"));
         assert!(!has_raw_call_marker("The tool_call field is documented."));
+    }
+
+    #[test]
+    fn multiple_gemma_calls_in_one_reply_are_all_parsed_with_nested_quotes() -> Result<()> {
+        let text = concat!(
+            "<|tool_call>call:write_file{content:<|\"|><svg id=\"poster\" viewBox=\"0 0 1000 540\"></svg><|\"|>,path:<|\"|>a.svg<|\"|>}<tool_call|>\n",
+            "<|tool_call>call:write_file{content:<|\"|>print(\"ok\")<|\"|>,path:<|\"|>b.py<|\"|>}<tool_call|>",
+        );
+
+        let calls = parse_gemma_calls(text);
+
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "write_file");
+        assert_eq!(calls[0].1.get("path"), Some(&json!("a.svg")));
+        assert_eq!(calls[1].0, "write_file");
+        assert_eq!(calls[1].1.get("path"), Some(&json!("b.py")));
+        Ok(())
     }
 }

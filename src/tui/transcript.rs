@@ -145,7 +145,9 @@ impl Transcript {
             AgentEvent::Text { text, .. } => {
                 self.update_running_step(|step| step.reasoning.push_str(&text))
             }
-            AgentEvent::TextEnded(_) | AgentEvent::Context(_) => {}
+            AgentEvent::TextEnded(_)
+            | AgentEvent::Context(_)
+            | AgentEvent::ToolCallProgress { .. } => {}
             AgentEvent::ToolCall {
                 id,
                 name,
@@ -451,9 +453,13 @@ impl Transcript {
             .lines
             .iter()
             .zip(&drawn.parts)
+            .enumerate()
             .skip(skipped)
             .take(taken)
-            .map(|(line, part)| focus_style(line, *part, focused_part))
+            .map(|(index, (line, part))| {
+                let is_part_header = index == 0 || drawn.parts[index - 1] != *part;
+                focus_style(line, *part, focused_part, is_part_header)
+            })
             .collect();
 
         self.rendered_blocks += usize::from(is_new);
@@ -588,10 +594,17 @@ fn notice_lines(text: &str) -> Vec<String> {
 }
 
 /// `line`, with a dark background when it belongs to the focused part.
-fn focus_style(line: &Line<'static>, part: Part, focused_part: Option<Part>) -> Line<'static> {
+/// Highlights only the single header line of the focused part (never expanded
+/// body lines beneath it, which often use `DarkGray` foreground text).
+fn focus_style(
+    line: &Line<'static>,
+    part: Part,
+    focused_part: Option<Part>,
+    is_part_header: bool,
+) -> Line<'static> {
     let line = line.clone();
 
-    match focused_part == Some(part) {
+    match focused_part == Some(part) && is_part_header {
         true => line.patch_style(Style::new().bg(Color::DarkGray)),
         false => line,
     }
@@ -871,6 +884,10 @@ mod tests {
 
         let lines = transcript.visible_lines(60, 0, 10, true);
         assert_eq!(lines[1].style.bg, Some(Color::DarkGray));
+        assert_eq!(
+            lines[2].style.bg, None,
+            "expanded body rows beneath the focused header must not be highlighted"
+        );
         assert_eq!(lines[0].style.bg, None);
 
         transcript.set_focus(Focus {
