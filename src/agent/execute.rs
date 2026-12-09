@@ -27,7 +27,7 @@ use super::quality::command_succeeded;
 use super::quality::placeholder_reason;
 use super::summary::result_summary;
 use super::tool::Tool;
-use crate::constants::agent::{COMMAND_TIMEOUT_SECONDS, MAX_OVERWRITE_LINES};
+use crate::constants::agent::COMMAND_TIMEOUT_SECONDS;
 use crate::constants::ansi::ANSI_GREEN_CHECK;
 use crate::constants::tools::{
     DEFAULT_LIST_DEPTH, DESTRUCTIVE_COMMAND_PATTERNS, MAX_TOOL_OUTPUT, UNSANDBOXED_COMMAND_WARNING,
@@ -189,7 +189,6 @@ async fn write_file<C: Confirmer>(
     ensure_not_read_only(config)?;
     ensure_not_placeholder(path, content)?;
     files.ensure_known(cwd, path)?;
-    ensure_not_long_overwrite(cwd, path)?;
     confirm_or_abort(config, confirmer, &format!("write file '{path}'?")).await?;
 
     let result = tools::write_file(cwd, path, content)?;
@@ -337,20 +336,6 @@ fn ensure_not_read_only(config: &AgentConfig) -> Result<()> {
     ensure!(
         !config.is_read_only,
         "this tool is disabled in read-only mode"
-    );
-
-    Ok(())
-}
-
-/// Bail if `path` is an existing file longer than [`MAX_OVERWRITE_LINES`]:
-/// rewriting it whole loses the parts the model does not repeat.
-fn ensure_not_long_overwrite(cwd: &Path, path: &str) -> Result<()> {
-    let lines = std::fs::read_to_string(cwd.join(path)).map_or(0, |text| text.lines().count());
-
-    ensure!(
-        lines <= MAX_OVERWRITE_LINES,
-        "{path} already has {lines} lines (limit {MAX_OVERWRITE_LINES}), so write_file will not \
-         overwrite it: change it with edit_file, one targeted edit per change"
     );
 
     Ok(())
@@ -761,41 +746,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn write_file_will_not_overwrite_a_long_file_it_has_read() -> Result<()> {
+    async fn write_file_can_rewrite_a_long_file_it_has_read_or_created() -> Result<()> {
         let root = temp_root();
         let config = test_config(&root, 1);
         let mut files = FileLog::default();
         let mut confirmer = FixedConfirmer::new(true);
         let chapter: String = (1..=600).map(|line| format!("line {line}\n")).collect();
-        let medium: String = (1..=300).map(|line| format!("line {line}\n")).collect();
         std::fs::write(root.join("chapter.md"), &chapter)?;
-        std::fs::write(root.join("medium.md"), &medium)?;
-        std::fs::write(root.join("short.md"), "one\ntwo\n")?;
+        std::fs::write(root.join("unread.md"), &chapter)?;
         files.saw(&root, "chapter.md");
-        files.saw(&root, "medium.md");
-        files.saw(&root, "short.md");
         let write = |path: &str| Tool::WriteFile {
             path: path.to_string(),
-            content: "# Shorter\n".to_string(),
+            content: "# Rewritten cleanly\n".to_string(),
         };
 
-        let refused = run(&config, write("chapter.md"), &mut files, &mut confirmer).await;
-        run(&config, write("medium.md"), &mut files, &mut confirmer).await?;
-        run(&config, write("short.md"), &mut files, &mut confirmer).await?;
+        let unread = run(&config, write("unread.md"), &mut files, &mut confirmer).await;
+        run(&config, write("chapter.md"), &mut files, &mut confirmer).await?;
 
-        let prompt_rule = format!("files longer than {MAX_OVERWRITE_LINES} lines are refused");
-        assert!(crate::constants::agent::NATIVE_SYSTEM_PROMPT.contains(&prompt_rule));
-        let refused_msg = format!("{refused:?}");
-        assert!(refused_msg.contains("already has 600 lines"));
-        assert!(!refused_msg.contains("new file"));
-        assert_eq!(std::fs::read_to_string(root.join("chapter.md"))?, chapter);
+        assert!(unread.is_err(), "unread existing file must still be protected");
+        assert_eq!(std::fs::read_to_string(root.join("unread.md"))?, chapter);
         assert_eq!(
-            std::fs::read_to_string(root.join("medium.md"))?,
-            "# Shorter\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(root.join("short.md"))?,
-            "# Shorter\n"
+            std::fs::read_to_string(root.join("chapter.md"))?,
+            "# Rewritten cleanly\n"
         );
 
         std::fs::remove_dir_all(root)?;

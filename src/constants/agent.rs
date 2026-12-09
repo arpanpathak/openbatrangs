@@ -41,11 +41,6 @@ pub const MIN_OUTPUT_TOKENS: u64 = 1_024;
 /// tokens before any thinking.
 pub const MAX_OUTPUT_TOKENS: u64 = 32_768;
 
-/// Longest existing file, in lines, that `write_file` may overwrite. Files
-/// up to this length can be rewritten cleanly in one call; longer files must
-/// be changed with `edit_file` so the model does not drop code from memory.
-pub const MAX_OVERWRITE_LINES: usize = 500;
-
 /// Share of the prompt budget, in percent, that the earlier turns of the
 /// conversation may use in a new task's first message.
 pub const EARLIER_TURNS_BUDGET_PERCENT: usize = 25;
@@ -159,10 +154,9 @@ Questions and work:
 - A request about this project needs the tools. List and read the relevant files before you change anything; never guess what a file contains.
 
 Changing files:
-- Change an existing file with edit_file for targeted edits. Copy old_string exactly from what read_file returned, including indentation, and keep it to the lines that change plus enough context to be unique. Make one edit per change.
-- For a full rewrite of an existing file you have already read or created, write_file is allowed up to 500 lines; files longer than 500 lines are refused.
-- Create a new file with write_file. One reply holds at most about 300 lines cleanly, so write a longer file in parts: write_file with the first part, then append_file with each next part, one part per reply, never repeating a part.
-- When edit_file cannot find old_string, read the file again and copy the exact text (or use write_file to rewrite the file if it is at most 500 lines).
+- Change an existing file with edit_file for small targeted edits. Copy old_string exactly from what read_file returned, including indentation, and keep it to the lines that change plus enough context to be unique. Make one edit per change.
+- Create a new file or cleanly rewrite a file you have already read or created with write_file (no need to delete the file first with rm). One reply holds at most about 300 lines cleanly, so write a longer file in parts: write_file with the first part, then append_file with each next part, one part per reply, never repeating a part.
+- When edit_file cannot find old_string, read the file again and copy the exact text, or rewrite the file cleanly with write_file.
 - Write complete, working code. No stubs or placeholders unless asked.
 - Use paths relative to the workspace root. Never read build, cache, data, or generated directories.
 
