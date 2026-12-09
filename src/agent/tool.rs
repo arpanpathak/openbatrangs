@@ -202,9 +202,9 @@ impl ToolName {
             Self::GrepFiles => "pattern (optional: path, max_results)",
             Self::WebSearch => "query",
             Self::WebRead => "url",
-            Self::WriteFile => "path, content",
-            Self::AppendFile => "path, content",
-            Self::EditFile => "path, old_string, new_string (optional: replace_all)",
+            Self::WriteFile => "path, text",
+            Self::AppendFile => "path, text",
+            Self::EditFile => "file_path, old_string, new_string (optional: replace_all)",
             Self::RunCommand => "command",
             Self::Finish => "optional: summary",
             Self::AskUser => "question (optional: options, multiple)",
@@ -213,7 +213,9 @@ impl ToolName {
 
     /// Extra recovery hint when a call to this tool is rejected with `sent_keys`.
     pub(super) fn rejection_hint(self, sent_keys: &[String]) -> Option<&'static str> {
-        let has_content = sent_keys.iter().any(|key| key == "content");
+        let has_content = sent_keys
+            .iter()
+            .any(|key| CONTENT_ALIASES.contains(&key.as_str()));
         let has_path = sent_keys
             .iter()
             .any(|key| PATH_ALIASES.contains(&key.as_str()));
@@ -223,7 +225,7 @@ impl ToolName {
                 Some("If you want to rewrite the whole file, call write_file instead of edit_file.")
             }
             Self::WriteFile | Self::AppendFile if has_content && !has_path => Some(
-                "Put 'path' first before 'content', or write the file using run_command if the \
+                "Put 'path' first before 'text', or write the file using run_command if the \
                  server's tool parser keeps dropping 'path'.",
             ),
             Self::ListFiles
@@ -330,11 +332,12 @@ fn web_read_tool(args: &Value) -> Result<Tool> {
     })
 }
 
-/// `write_file`: a required path and the complete content.
+/// `write_file`: a required path and the complete file text.
 fn write_file_tool(args: &Value) -> Result<Tool> {
     Ok(Tool::WriteFile {
         path: required_path_arg(args, "write_file")?.to_string(),
-        content: required_string_arg(args, "content", "write_file")?.to_string(),
+        content: required_aliased_string_arg(args, &CONTENT_ALIASES, "text", "write_file")?
+            .to_string(),
     })
 }
 
@@ -342,7 +345,8 @@ fn write_file_tool(args: &Value) -> Result<Tool> {
 fn append_file_tool(args: &Value) -> Result<Tool> {
     Ok(Tool::AppendFile {
         path: required_path_arg(args, "append_file")?.to_string(),
-        content: required_string_arg(args, "content", "append_file")?.to_string(),
+        content: required_aliased_string_arg(args, &CONTENT_ALIASES, "text", "append_file")?
+            .to_string(),
     })
 }
 
@@ -501,6 +505,13 @@ pub(super) fn required_string_arg<'a>(
 
 /// Names models use for a path argument besides the documented `path`.
 const PATH_ALIASES: [&str; 5] = ["path", "file_path", "filepath", "file", "filename"];
+
+/// Names accepted for `write_file` and `append_file` body text.
+///
+/// `text` is advertised in the tool schema so it sorts after `path`
+/// alphabetically for templates (such as Gemma 4's) that emit properties in
+/// key order; `content` remains accepted for backwards compatibility.
+const CONTENT_ALIASES: [&str; 2] = ["text", "content"];
 
 /// Names models use for `edit_file`'s `old_string` besides the documented name.
 const OLD_STRING_ALIASES: [&str; 6] = ["old_string", "old_text", "old", "search", "target", "find"];
@@ -924,5 +935,27 @@ mod tests {
         }
 
         assert_eq!(ToolName::parse("unknown_tool"), None);
+    }
+
+    #[test]
+    fn write_and_append_file_accept_text_and_content_aliases() -> Result<()> {
+        for key in ["text", "content"] {
+            assert_eq!(
+                tool("write_file", json!({"path": "a.py", key: "print(1)\n"}))?,
+                Tool::WriteFile {
+                    path: "a.py".to_string(),
+                    content: "print(1)\n".to_string(),
+                }
+            );
+            assert_eq!(
+                tool("append_file", json!({"path": "a.py", key: "print(2)\n"}))?,
+                Tool::AppendFile {
+                    path: "a.py".to_string(),
+                    content: "print(2)\n".to_string(),
+                }
+            );
+        }
+
+        Ok(())
     }
 }

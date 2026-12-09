@@ -835,7 +835,7 @@ impl App {
             }
             AgentEvent::ToolCall {
                 name, arguments, ..
-            } => self.last_action = format!("🔧 {}", describe_call(name, arguments)),
+            } => self.last_action = describe_call(name, arguments),
             AgentEvent::AskUser { question } => self.on_question(question),
             AgentEvent::StepLimitReached { max_steps } => self.on_step_limit(*max_steps),
             AgentEvent::Finished { answer, .. } => self.reply = answer.clone(),
@@ -3417,7 +3417,7 @@ mod tests {
         app.handle_event(UiEvent::Log(String::new()), &client, &tx);
         app.handle_event(UiEvent::Agent(call), &client, &tx);
 
-        assert_eq!(app.last_action, "🔧 write_file → a.txt");
+        assert_eq!(app.last_action, "write_file → a.txt");
         assert_eq!(app.transcript.text(), "pulling");
 
         Ok(())
