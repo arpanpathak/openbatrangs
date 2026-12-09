@@ -60,16 +60,19 @@ pub(super) fn parse_tegrastats(line: &str) -> Option<GpuStats> {
 /// or the sum of the three INA3221 rails (`VDD_GPU`, `VDD_CPU_SOC_MSS`,
 /// `VIN_SYS_5V0`) on Jetson AGX Thor.
 fn tegrastats_board_power_mw(patterns: &TegrastatsPatterns, line: &str) -> Option<f64> {
-    if let Some(vdd_in) = first_number(&patterns.vdd_in, line) {
-        return Some(vdd_in);
-    }
+    first_number(&patterns.vdd_in, line).or_else(|| thor_rails_mw(patterns, line))
+}
 
-    let rails = [
-        first_number(&patterns.vdd_gpu, line),
-        first_number(&patterns.vdd_cpu_soc_mss, line),
-        first_number(&patterns.vin_sys_5v0, line),
-    ];
-    let present: Vec<f64> = rails.into_iter().flatten().collect();
+/// Sum of Jetson AGX Thor's three INA3221 supply rails in milliwatts.
+fn thor_rails_mw(patterns: &TegrastatsPatterns, line: &str) -> Option<f64> {
+    let present: Vec<f64> = [
+        &patterns.vdd_gpu,
+        &patterns.vdd_cpu_soc_mss,
+        &patterns.vin_sys_5v0,
+    ]
+    .into_iter()
+    .filter_map(|pattern| first_number(pattern, line))
+    .collect();
 
     (!present.is_empty()).then(|| present.iter().sum())
 }
