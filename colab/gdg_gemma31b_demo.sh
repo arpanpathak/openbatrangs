@@ -47,6 +47,8 @@ detect_gpu_profile() {
     GPU_MEM_MIB="$(nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits | head -n 1 | tr -d ' ')"
     GPU_CC="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d ' ' || echo "8.0")"
     GPU_CC_MAJOR="${GPU_CC%%.*}"
+    GPU_CC_MINOR="${GPU_CC#*.}"
+    GPU_CC_INT=$(( GPU_CC_MAJOR * 10 + GPU_CC_MINOR ))
 
     bold "Detected GPU: ${GPU_NAME} (${GPU_MEM_MIB} MiB VRAM, sm_${GPU_CC/./})"
 
@@ -72,7 +74,10 @@ detect_gpu_profile() {
         DRAFT_MODEL="google/gemma-4-31B-it-assistant"
         CTX="${MAX_MODEL_LEN:-65536}"
         GPU_UTIL="0.93"
-        EXTRA_FLAGS+=(--kv-cache-dtype fp8)
+        # Native FP8 KV cache requires Ada/Hopper/Blackwell (sm_89+); A100 (sm_80) uses BF16 KV cache.
+        if [ "${GPU_CC_INT}" -ge 89 ]; then
+            EXTRA_FLAGS+=(--kv-cache-dtype fp8)
+        fi
         bold "vLLM tier: official QAT W4A16 31B (${MODEL}) + MTP 3-tok draft (${CTX} ctx)"
     elif [ "${GPU_MEM_MIB}" -ge 21000 ]; then
         SERVED_NAME="${SERVED_NAME:-gemma-4-26b-a4b}"
@@ -80,7 +85,7 @@ detect_gpu_profile() {
         DRAFT_MODEL="google/gemma-4-26B-A4B-it-assistant"
         CTX="${MAX_MODEL_LEN:-32768}"
         GPU_UTIL="0.92"
-        if [ "${GPU_CC_MAJOR}" -ge 8 ]; then
+        if [ "${GPU_CC_INT}" -ge 89 ]; then
             EXTRA_FLAGS+=(--kv-cache-dtype fp8)
         fi
         bold "vLLM tier: MoE 26B-A4B W4A16 Marlin (${MODEL}) + MTP 3-tok draft (${CTX} ctx)"
