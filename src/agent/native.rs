@@ -34,7 +34,7 @@ use super::{
 };
 use crate::constants::agent::{
     BROKEN_CALL_NOTE, CHARS_PER_TOKEN, CONTEXT_RESERVE_TOKENS, CUT_REPLY_NOTE, EMPTY_TURN_NUDGE,
-    MAX_OUTPUT_TOKENS, MAX_OVERWRITE_LINES, MIN_OUTPUT_TOKENS, MIN_TOOL_RESULT_CHARS,
+    MAX_OUTPUT_TOKENS, MIN_OUTPUT_TOKENS, MIN_TOOL_RESULT_CHARS,
     NATIVE_SYSTEM_PROMPT, PROMISE_NOTE, PROMISE_PHRASES, RUNAWAY_NOTE, TOOL_CHOICE_AUTO,
     TOOL_CHOICE_REQUIRED,
 };
@@ -1568,9 +1568,7 @@ pub(crate) fn tools_schema() -> Value {
             "type": "function",
             "function": {
                 "name": "write_file",
-                "description": format!(
-                    "Create a new file, or rewrite an existing file up to {MAX_OVERWRITE_LINES} lines that you have read or created in this run (files longer than {MAX_OVERWRITE_LINES} lines must be changed with edit_file). For files longer than about 300 lines, write in parts: write_file with the first part, then append_file with each next part. Parent directories are created as needed."
-                ),
+                "description": "Create a new file, or cleanly overwrite an existing file you have already read or created in this run. For files longer than about 300 lines, write in parts: write_file with the first part, then append_file with each next part. Parent directories are created as needed.",
                 "parameters": {
                     "type": "object",
                     "properties": {

@@ -12,7 +12,6 @@
 
 use super::path::{canonical_root, ensure_canonical_within_root, resolve_in_root};
 use super::text::{truncate, truncate_to};
-use crate::constants::agent::MAX_OVERWRITE_LINES;
 use crate::constants::tools::{
     BINARY_SNIFF_BYTES, DUPLICATE_EDIT_ENDING_LINES, DUPLICATE_EDIT_MAX_PREFIX_LINES,
     DUPLICATE_EDIT_MIN_FILE_LINES, DUPLICATE_EDIT_NEW_DIVISOR, DUPLICATE_EDIT_OLD_DIVISOR,
@@ -554,8 +553,8 @@ fn refuse_duplicate_document(
         bail!(
             "refusing edit_file on {path}: old_string matches only part of the file while \
              new_string looks like a full-file replacement, which would leave duplicate old \
-             lines at the bottom. Use write_file for a full rewrite (up to {MAX_OVERWRITE_LINES} \
-             lines), or put only the changed section in old_string and new_string."
+             lines at the bottom. Use write_file for a full rewrite, or put only the changed \
+             section in old_string and new_string."
         );
     }
 
