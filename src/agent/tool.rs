@@ -213,10 +213,19 @@ impl ToolName {
 
     /// Extra recovery hint when a call to this tool is rejected with `sent_keys`.
     pub(super) fn rejection_hint(self, sent_keys: &[String]) -> Option<&'static str> {
+        let has_content = sent_keys.iter().any(|key| key == "content");
+        let has_path = sent_keys
+            .iter()
+            .any(|key| PATH_ALIASES.contains(&key.as_str()));
+
         match self {
-            Self::EditFile if sent_keys.iter().any(|key| key == "content") => {
+            Self::EditFile if has_content => {
                 Some("If you want to rewrite the whole file, call write_file instead of edit_file.")
             }
+            Self::WriteFile | Self::AppendFile if has_content && !has_path => Some(
+                "Put 'path' first before 'content', or write the file using run_command if the \
+                 server's tool parser keeps dropping 'path'.",
+            ),
             Self::ListFiles
             | Self::ReadFile
             | Self::GrepFiles

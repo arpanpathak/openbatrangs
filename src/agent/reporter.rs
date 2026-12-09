@@ -65,6 +65,15 @@ pub enum AgentEvent {
     },
     /// The streamed text of this kind has ended.
     TextEnded(TextKind),
+    /// Incremental progress while the model streams a tool call's arguments.
+    ToolCallProgress {
+        /// Tool name once known; may be empty on the very first chunk.
+        name: String,
+        /// Total argument bytes accumulated so far for this call.
+        bytes: usize,
+        /// Characters received in this streamed chunk (for live `tok/s`).
+        delta_chars: usize,
+    },
     /// The model called a tool.
     ToolCall {
         /// Call id; the result carries the same id.
@@ -207,6 +216,7 @@ impl StdoutReporter {
             } => self.step_header(step, max_steps, &model, loop_kind),
             AgentEvent::Text { kind, text } => self.text(kind, &text),
             AgentEvent::TextEnded(kind) => self.end_text(kind),
+            AgentEvent::ToolCallProgress { .. } => String::new(),
             AgentEvent::ToolCall {
                 name, arguments, ..
             } => self.tool_call(&name, &arguments),

@@ -19,8 +19,9 @@ use crate::cli::{
 use crate::constants::cli::DEFAULT_OLLAMA_URL;
 use crate::constants::models::BYTES_PER_GIGABYTE;
 use crate::constants::tui::{
-    CHARS_PER_TOKEN, CHAT_SCROLL_STEP, EDGE_SCROLL_RAMP_TICKS, MAX_EDGE_SCROLL_ROWS,
-    MAX_TRANSCRIPT_BLOCKS, SPINNER, STREAM_GAP, TOKEN_RATE_MIN_ELAPSED, VIM_TERMINALS,
+    BYTES_PER_KIBIBYTE, CHARS_PER_TOKEN, CHAT_SCROLL_STEP, EDGE_SCROLL_RAMP_TICKS,
+    MAX_EDGE_SCROLL_ROWS, MAX_TRANSCRIPT_BLOCKS, SPINNER, STREAM_GAP, TOKEN_RATE_MIN_ELAPSED,
+    VIM_TERMINALS,
 };
 use crate::ollama::{ChatMessage, OllamaClient, OllamaModel, Role};
 use crate::perf::{PerfMonitor, ServerPoller, ServerStatsFeed, SystemStats, server_host};
@@ -227,6 +228,8 @@ enum InputAction {
     /// Accept the highlighted suggestion, or focus the transcript when
     /// there is none (Tab).
     Complete,
+    /// Clear any active transcript selection without touching composed input (Esc).
+    ClearSelection,
     /// Submit the input as a task or slash command.
     Submit,
     /// Do nothing. Esc lands here on purpose: it must neither quit the TUI
@@ -820,6 +823,16 @@ impl App {
                 text,
             } => self.on_answer_text(text),
             AgentEvent::Text { text, .. } => self.measure_text(text),
+            AgentEvent::ToolCallProgress {
+                name,
+                bytes,
+                delta_chars,
+            } => {
+                if *delta_chars > 0 {
+                    self.measure_chars(*delta_chars as u64);
+                }
+                self.last_action = format_drafting_action(name, *bytes);
+            }
             AgentEvent::ToolCall {
                 name, arguments, ..
             } => self.last_action = format!("🔧 {}", describe_call(name, arguments)),
@@ -862,8 +875,12 @@ impl App {
 
     /// Update the token rate for streamed `text`.
     fn measure_text(&mut self, text: &str) {
+        self.measure_chars(text.chars().count() as u64);
+    }
+
+    /// Update the token rate for `chunk_chars` streamed characters.
+    fn measure_chars(&mut self, chunk_chars: u64) {
         let now = Instant::now();
-        let chunk_chars = text.chars().count() as u64;
 
         self.stream_started_at = self.stream_started_at.or(Some(now));
         self.stream_chars += chunk_chars;
@@ -1130,6 +1147,7 @@ impl App {
             InputAction::PageUp => self.scroll_chat_page(-1),
             InputAction::PageDown => self.scroll_chat_page(1),
             InputAction::Complete => self.complete_or_focus_transcript(),
+            InputAction::ClearSelection => self.selection = None,
             InputAction::Submit => self.submit_or_continue(client, tx).await,
             InputAction::Nothing => {}
         }
@@ -1165,7 +1183,10 @@ impl App {
             TranscriptKey::Up => self.move_transcript_focus(-1),
             TranscriptKey::Down => self.move_transcript_focus(1),
             TranscriptKey::Toggle => self.toggle_focused_part(),
-            TranscriptKey::Leave => self.focus_area = FocusArea::Input,
+            TranscriptKey::Leave => {
+                self.focus_area = FocusArea::Input;
+                self.selection = None;
+            }
             TranscriptKey::PageUp => self.scroll_chat_page(-1),
             TranscriptKey::PageDown => self.scroll_chat_page(1),
             TranscriptKey::Ignore => {}
@@ -1370,6 +1391,13 @@ impl App {
             return;
         };
 
+        // Ignore stationary drags: while output streams in Follow mode, new
+        // rows shift `text_point(cell)` under an unmoving pointer, which
+        // would turn a normal click-to-expand into a full-block selection.
+        if cell == press.cell && self.selection.is_none() {
+            return;
+        }
+
         let area = self.last_chat_area.unwrap_or_default();
         let held_direction = self.drag_edge.map(|(direction, _cell)| direction);
         let direction = edge_direction(area, cell);
@@ -1483,6 +1511,7 @@ impl App {
 
     /// Focus the clicked part and fold it, or open the file it names.
     fn act_on_row(&mut self, hit: RowHit) {
+        self.selection = None;
         self.transcript.set_focus(Focus {
             block: hit.block,
             part: hit.part,
@@ -1879,6 +1908,7 @@ fn input_action(key: &KeyEvent) -> InputAction {
         (KeyCode::PageUp, _) => InputAction::PageUp,
         (KeyCode::PageDown, _) => InputAction::PageDown,
         (KeyCode::Tab, _) => InputAction::Complete,
+        (KeyCode::Esc, _) => InputAction::ClearSelection,
         (KeyCode::Enter, _) => enter_action(key.modifiers),
         _ => InputAction::Nothing,
     }
@@ -1942,6 +1972,19 @@ fn picker_key(key: &KeyEvent) -> PickerKey {
 /// A worker that was cancelled no longer listens, and then the answer is not needed.
 fn send_answer(pending: PendingConfirmation, answer: bool) {
     pending.response.send(answer).ok();
+}
+
+/// Status line shown while a tool call's arguments are streaming from the
+/// model, e.g. `🔧 drafting write_file (4.2 KB)`.
+fn format_drafting_action(name: &str, bytes: usize) -> String {
+    let label = if name.is_empty() { "tool call" } else { name };
+
+    if bytes < BYTES_PER_KIBIBYTE {
+        return format!("🔧 drafting {label} ({bytes} B)");
+    }
+
+    let kib = bytes as f64 / BYTES_PER_KIBIBYTE as f64;
+    format!("🔧 drafting {label} ({kib:.1} KB)")
 }
 
 /// Report a finished agent task to the event loop.
@@ -4083,6 +4126,7 @@ fn model_summary(model: &OllamaModel) -> String {
 #[cfg(test)]
 mod model_summary_tests {
     use super::*;
+    use clap::Parser;
 
     #[test]
     fn a_model_with_every_detail_lists_them_all() -> anyhow::Result<()> {
@@ -4112,5 +4156,73 @@ mod model_summary_tests {
         assert_eq!(model_summary(&model), "model: Gemma-4-26B-A4B-NVFP4");
 
         Ok(())
+    }
+
+    #[test]
+    fn stationary_drag_during_streaming_does_not_create_selection() {
+        let mut app = App::new(
+            &Cli::parse_from(["openbatrangs"]),
+            Arc::new(Mutex::new(None)),
+        );
+        app.last_chat_area = Some(Rect::new(0, 0, 60, 10));
+        for index in 0..20 {
+            app.notice(format!("line {index}"));
+        }
+
+        let cell = Position::new(5, 3);
+        app.press_at(cell);
+        for index in 20..35 {
+            app.notice(format!("line {index}"));
+        }
+        app.drag_to(cell);
+
+        assert_eq!(
+            app.selection, None,
+            "auto-scroll under an unmoving pointer must not select text"
+        );
+    }
+
+    #[tokio::test]
+    async fn esc_clears_active_selection_without_losing_input() -> anyhow::Result<()> {
+        let client = OllamaClient::new("http://127.0.0.1:9")?;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = App::new(
+            &Cli::parse_from(["openbatrangs"]),
+            Arc::new(Mutex::new(None)),
+        );
+        app.input = "keep me".to_string();
+        app.cursor = 7;
+        app.selection = Some(Selection {
+            anchor: TextPoint { row: 1, column: 0 },
+            cursor: TextPoint { row: 5, column: 4 },
+        });
+
+        app.handle_key(
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            &client,
+            &tx,
+        )
+        .await;
+
+        assert_eq!(app.selection, None);
+        assert_eq!(app.input, "keep me");
+        Ok(())
+    }
+
+    #[test]
+    fn tool_call_progress_updates_action_and_stream_chars() {
+        let mut app = App::new(
+            &Cli::parse_from(["openbatrangs"]),
+            Arc::new(Mutex::new(None)),
+        );
+
+        app.on_agent_event(AgentEvent::ToolCallProgress {
+            name: "write_file".to_string(),
+            bytes: 2_560,
+            delta_chars: 120,
+        });
+
+        assert_eq!(app.last_action, "🔧 drafting write_file (2.5 KB)");
+        assert_eq!(app.stream_chars, 120);
     }
 }

@@ -22,7 +22,7 @@ use super::context::{context_use, max_prompt_chars, truncate_chars};
 use super::environment::{environment_facts, project_has_build_manifest};
 use super::execute::{absolute_paths, run_tool_call};
 use super::file_log::FileLog;
-use super::gemma_call::{has_raw_call_marker, parse_gemma_call};
+use super::gemma_call::{has_raw_call_marker, parse_gemma_calls};
 use super::quality::{FinishGate, command_succeeded};
 use super::repeats::RepeatGuard;
 use super::research::task_with_documentation;
@@ -449,12 +449,28 @@ impl TurnPrinter {
         });
     }
 
-    /// Add tool-call chunks to the turn.
+    /// Add tool-call chunks to the turn, checking for runaway repetition in
+    /// streamed arguments and reporting live drafting progress to the UI.
     fn tool_calls<R: Reporter>(&mut self, calls: Vec<ToolCallDelta>, reporter: &mut R) {
         self.end_thinking(reporter);
 
-        for call in calls {
-            self.turn.absorb(call);
+        for delta in calls {
+            let delta_chars = delta.arguments.chars().count()
+                + delta.name.as_deref().map_or(0, |name| name.chars().count());
+            let index = delta.index as usize;
+            self.turn.absorb(delta);
+
+            let call = &self.turn.calls[index];
+            if ends_in_a_loop(&call.arguments) {
+                self.turn.is_runaway = true;
+            }
+            if delta_chars > 0 || !call.name.is_empty() {
+                reporter.report(AgentEvent::ToolCallProgress {
+                    name: call.name.clone(),
+                    bytes: call.arguments.len(),
+                    delta_chars,
+                });
+            }
         }
     }
 
@@ -598,20 +614,19 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         State::Stream
     }
 
-    /// Run a tool call the model wrote as text; otherwise the text is the
+    /// Run tool calls the model wrote as text; otherwise the text is the
     /// answer, an empty turn, or a broken call when it holds a call marker.
     fn reply(&mut self, turn: Turn) -> State {
-        let Some(call) = parse_text_tool_call(&turn.content) else {
+        let calls = parse_text_tool_calls(&turn.content);
+
+        if calls.is_empty() {
             return state_for_text(turn.content);
-        };
+        }
 
         self.reporter
             .notice("\n⚠️ The model wrote its tool call as text; executing it anyway.".to_string());
 
-        State::RunTools(Turn {
-            calls: vec![call],
-            ..turn
-        })
+        State::RunTools(Turn { calls, ..turn })
     }
 
     /// Answer the first two empty turns in a row with a nudge message; the
@@ -1277,34 +1292,46 @@ fn request_body(model: &str, messages: &[Message], num_ctx: u64, think: bool) ->
     })
 }
 
-/// Parse a tool call the model wrote as plain text instead of using the
+/// Parse tool calls the model wrote as plain text instead of using the
 /// server's structured `tool_calls` channel.
 ///
 /// Some served models put `{"name": ..., "arguments": ...}` in the reply
 /// text, and Gemma writes its own call syntax there when the server's
 /// parser misses it; the loop would otherwise treat either as the final
-/// answer. Known tools are extracted and executed instead; anything else is
+/// answer. Every valid known call is extracted and executed; anything else is
 /// left to the answer path.
-fn parse_text_tool_call(content: &str) -> Option<Invocation> {
-    let invocation = serde_json::from_str::<Value>(strip_code_fence(content))
+fn parse_text_tool_calls(content: &str) -> Vec<Invocation> {
+    if let Some(invocation) = serde_json::from_str::<Value>(strip_code_fence(content))
         .ok()
         .and_then(|value| text_invocation(&value))
-        .or_else(|| gemma_invocation(content))?;
+        .filter(|invocation| parse_call(invocation).is_ok())
+    {
+        return vec![invocation];
+    }
 
-    let is_known_tool = parse_call(&invocation).is_ok();
-    is_known_tool.then_some(invocation)
+    gemma_invocations(content)
+        .into_iter()
+        .filter(|invocation| parse_call(invocation).is_ok())
+        .collect()
 }
 
-/// The invocation of a complete Gemma tool call in `content`, in Gemma's
-/// own `<|tool_call>call:name{...}<tool_call|>` syntax.
-fn gemma_invocation(content: &str) -> Option<Invocation> {
-    let (name, arguments) = parse_gemma_call(content)?;
+/// First valid tool call written as plain text, if any.
+#[cfg(test)]
+fn parse_text_tool_call(content: &str) -> Option<Invocation> {
+    parse_text_tool_calls(content).into_iter().next()
+}
 
-    Some(Invocation {
-        id: String::new(),
-        name: name.to_string(),
-        arguments: Value::Object(arguments).to_string(),
-    })
+/// Every complete Gemma tool call in `content`, in Gemma's own
+/// `<|tool_call>call:name{...}<tool_call|>` syntax.
+fn gemma_invocations(content: &str) -> Vec<Invocation> {
+    parse_gemma_calls(content)
+        .into_iter()
+        .map(|(name, arguments)| Invocation {
+            id: String::new(),
+            name: name.to_string(),
+            arguments: Value::Object(arguments).to_string(),
+        })
+        .collect()
 }
 
 /// The invocation in a parsed `{"name": ..., "arguments": ...}` object.
@@ -3352,5 +3379,61 @@ mod tests {
 
         std::fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    #[test]
+    fn write_file_missing_path_hint_suggests_path_first_or_run_command() {
+        let call = Invocation {
+            id: "c1".to_string(),
+            name: "write_file".to_string(),
+            arguments: r#"{"content":"<html></html>"}"#.to_string(),
+        };
+        let error = anyhow::anyhow!("write_file requires 'path'");
+
+        let message = rejection_feedback(&call, &error);
+
+        assert!(message.contains("You sent keys: content."));
+        assert!(message.contains("Put 'path' first before 'content'"));
+        assert!(message.contains("run_command"));
+    }
+
+    #[test]
+    fn streaming_tool_calls_emit_progress_and_catch_runaway_loops() {
+        struct EventLog(Vec<AgentEvent>);
+        impl Reporter for EventLog {
+            fn report(&mut self, event: AgentEvent) {
+                self.0.push(event);
+            }
+        }
+
+        let mut printer = TurnPrinter::new(true);
+        let mut log = EventLog(Vec::new());
+        printer.take(
+            Delta::ToolCalls(vec![ToolCallDelta {
+                index: 0,
+                id: Some("c1".to_string()),
+                name: Some("write_file".to_string()),
+                arguments: r#"{"path":"a.py","content":""#.to_string(),
+            }]),
+            &mut log,
+        );
+
+        assert!(log.0.iter().any(|event| matches!(
+            event,
+            AgentEvent::ToolCallProgress { name, bytes, delta_chars }
+                if name == "write_file" && *bytes > 0 && *delta_chars > 0
+        )));
+        assert!(!printer.turn.is_runaway);
+
+        printer.take(
+            Delta::ToolCalls(vec![ToolCallDelta {
+                index: 0,
+                id: None,
+                name: None,
+                arguments: "repeat_loop_".repeat(50),
+            }]),
+            &mut log,
+        );
+        assert!(printer.turn.is_runaway);
     }
 }
