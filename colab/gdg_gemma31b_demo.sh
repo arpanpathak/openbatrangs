@@ -84,7 +84,8 @@ detect_gpu_profile() {
         MODEL="${MODEL_OVERRIDE:-cyankiwi/gemma-4-26B-A4B-it-AWQ-4bit}"
         DRAFT_MODEL="google/gemma-4-26B-A4B-it-assistant"
         CTX="${MAX_MODEL_LEN:-32768}"
-        GPU_UTIL="0.92"
+        GPU_UTIL="0.95"
+        EXTRA_FLAGS+=(--max-num-seqs 2)
         if [ "${GPU_CC_INT}" -ge 89 ]; then
             EXTRA_FLAGS+=(--kv-cache-dtype fp8)
         fi
