@@ -763,7 +763,10 @@ mod tests {
         let unread = run(&config, write("unread.md"), &mut files, &mut confirmer).await;
         run(&config, write("chapter.md"), &mut files, &mut confirmer).await?;
 
-        assert!(unread.is_err(), "unread existing file must still be protected");
+        assert!(
+            unread.is_err(),
+            "unread existing file must still be protected"
+        );
         assert_eq!(std::fs::read_to_string(root.join("unread.md"))?, chapter);
         assert_eq!(
             std::fs::read_to_string(root.join("chapter.md"))?,

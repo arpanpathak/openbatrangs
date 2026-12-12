@@ -44,7 +44,7 @@ pub(super) struct GpuStats {
 pub(super) fn parse_tegrastats(line: &str) -> Option<GpuStats> {
     let patterns = tegra_patterns()?;
     let ram = patterns.ram.captures(line)?;
-    let power_milliwatts = first_number(&patterns.vdd_in, line);
+    let power_milliwatts = tegrastats_board_power_mw(patterns, line);
 
     Some(GpuStats {
         name: None,
@@ -54,6 +54,27 @@ pub(super) fn parse_tegrastats(line: &str) -> Option<GpuStats> {
         power_watts: power_milliwatts.map(|milliwatts| milliwatts / MILLIWATTS_PER_WATT),
         temp_c: first_number(&patterns.gpu_temp, line),
     })
+}
+
+/// Total board power in milliwatts from `tegrastats`: `VDD_IN` on Jetson Orin,
+/// or the sum of the three INA3221 rails (`VDD_GPU`, `VDD_CPU_SOC_MSS`,
+/// `VIN_SYS_5V0`) on Jetson AGX Thor.
+fn tegrastats_board_power_mw(patterns: &TegrastatsPatterns, line: &str) -> Option<f64> {
+    first_number(&patterns.vdd_in, line).or_else(|| thor_rails_mw(patterns, line))
+}
+
+/// Sum of Jetson AGX Thor's three INA3221 supply rails in milliwatts.
+fn thor_rails_mw(patterns: &TegrastatsPatterns, line: &str) -> Option<f64> {
+    let present: Vec<f64> = [
+        &patterns.vdd_gpu,
+        &patterns.vdd_cpu_soc_mss,
+        &patterns.vin_sys_5v0,
+    ]
+    .into_iter()
+    .filter_map(|pattern| first_number(pattern, line))
+    .collect();
+
+    (!present.is_empty()).then(|| present.iter().sum())
 }
 
 /// The first capture group of `pattern` in `line`, as a number.
@@ -146,8 +167,14 @@ struct TegrastatsPatterns {
     gr3d: Regex,
     /// Matches `gpu@tempC` for GPU temperature.
     gpu_temp: Regex,
-    /// Matches `VDD_IN milliwattsmW/` for board power draw.
+    /// Matches `VDD_IN milliwattsmW/` for board power draw on Orin.
     vdd_in: Regex,
+    /// Matches `VDD_GPU milliwattsmW/` for the Thor GPU rail.
+    vdd_gpu: Regex,
+    /// Matches `VDD_CPU_SOC_MSS milliwattsmW/` for the Thor CPU/SoC/memory rail.
+    vdd_cpu_soc_mss: Regex,
+    /// Matches `VIN_SYS_5V0 milliwattsmW/` for the Thor 5V carrier/system rail.
+    vin_sys_5v0: Regex,
 }
 
 /// The compiled `tegrastats` patterns, built once per process.
@@ -166,6 +193,9 @@ fn compile_tegra_patterns() -> Result<TegrastatsPatterns, regex::Error> {
         gr3d: Regex::new(r"GR3D_FREQ (\d+)%")?,
         gpu_temp: Regex::new(r"gpu@([\d.]+)C")?,
         vdd_in: Regex::new(r"VDD_IN (\d+)mW/")?,
+        vdd_gpu: Regex::new(r"VDD_GPU (\d+)mW/")?,
+        vdd_cpu_soc_mss: Regex::new(r"VDD_CPU_SOC_MSS (\d+)mW/")?,
+        vin_sys_5v0: Regex::new(r"VIN_SYS_5V0 (\d+)mW/")?,
     })
 }
 
@@ -184,6 +214,18 @@ mod tests {
         assert_eq!(stats.util_percent, Some(0.0));
         assert_eq!(stats.temp_c, Some(54.437));
         assert_eq!(stats.power_watts, Some(7.716));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_thor_tegrastats_board_power_from_ina3221_rails() -> Result<()> {
+        let line = "12-09-2026 01:14:27 RAM 99595/125749MB (lfb 52x4MB) CPU [0%@2601] cpu@46.843C/46.843C gpu@49.937C/49.937C VDD_GPU 17089mW/17301mW/17487mW VDD_CPU_SOC_MSS 14307mW/13989mW/14307mW VIN_SYS_5V0 13044mW/12936mW/13044mW VIN 76024mW/37076mW/76024mW";
+        let stats = parse_tegrastats(line).context("the Thor line should parse")?;
+
+        assert_eq!(stats.memory_used_mb, Some(99595));
+        assert_eq!(stats.memory_total_mb, Some(125749));
+        assert_eq!(stats.temp_c, Some(49.937));
+        assert_eq!(stats.power_watts, Some(44.44));
         Ok(())
     }
 

@@ -324,36 +324,44 @@ cd /content/project
 openbatrangs --no-sandbox --openai-url http://localhost:8000/v1 --model nvidia/Gemma-4-31B-IT-NVFP4
 ```
 
-#### Gemma 4 31B on an A100 80 GB with one command
+#### Gemma 4 on any Colab GPU with one command
 
-On an A100 80 GB runtime, `colab/gemma31b.sh` does every step above. Open
-Colab's terminal from the button at the bottom left, and run:
+`colab/gdg_gemma31b_demo.sh` installs openbatrangs and vLLM, inspects your
+runtime's GPU and VRAM, picks the strongest Gemma 4 checkpoint and context
+window that fits, starts vLLM in the background with prefix caching, chunked
+prefill and Gemma 4 tool/reasoning parsers, and opens the terminal UI. Open
+Colab's terminal from the button at the bottom left and run:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/arpanpathak/openbatrangs/main/colab/gemma31b.sh | bash
+curl -fsSL https://raw.githubusercontent.com/arpanpathak/openbatrangs/main/colab/gdg_gemma31b_demo.sh | bash
 ```
 
-The script installs openbatrangs and vLLM, starts vLLM with the draft model and
-Gemma 4's whole context of 262,144 tokens, and opens the terminal UI in `/content/project`.
-vLLM converts the 16-bit weights to FP8 as it loads them. In FP8, the weights
-take 31 GB instead of 62 GB, which leaves most of the GPU for the KV cache, the
-memory that holds the context. The A100 has no FP8 arithmetic, so vLLM keeps
-the weights in FP8 and computes in 16 bits. The first start downloads about 62 GB and takes 10 to
-20 minutes; `tail -f /content/vllm.log` in a second terminal shows its progress.
-To work in your own repository, pass its URL:
+| GPU | Memory | Checkpoint | Draft model (MTP) | `--max-model-len` |
+| --- | --- | --- | --- | --- |
+| G4 (RTX PRO 6000) | 96 GB | `nvidia/Gemma-4-31B-IT-NVFP4` | `gemma-4-31B-it-assistant` | `262144` |
+| A100 / H100 | 80 GB | `google/gemma-4-31B-it` (online FP8) | `gemma-4-31B-it-assistant` | `262144` |
+| A100 / A6000 | 40-48 GB | `google/gemma-4-31B-it-qat-w4a16-ct` | `gemma-4-31B-it-assistant` | `65536` |
+| L4 / RTX 4090 | 24 GB | `cyankiwi/gemma-4-26B-A4B-it-AWQ-4bit` | `gemma-4-26B-A4B-it-assistant` | `32768` |
+| T4 / V100 / P100 | 16 GB | `google/gemma-4-12B-it-qat-w4a16-ct` | none | `16384` |
+
+The script enables FP8 KV cache only on Ada, Hopper and Blackwell GPUs
+(`sm_89+`), keeping `bfloat16` KV cache on Ampere A100 (`sm_80`), and adds
+`--dtype half --enforce-eager` on Turing/Volta GPUs (`T4`/`V100`). To work in
+your own repository, pass its URL:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/arpanpathak/openbatrangs/main/colab/gemma31b.sh | bash -s -- https://github.com/you/your-repo
+curl -fsSL https://raw.githubusercontent.com/arpanpathak/openbatrangs/main/colab/gdg_gemma31b_demo.sh | bash -s -- https://github.com/you/your-repo
 ```
 
-When you quit the terminal UI, the server keeps running, so the same command
-opens the UI again at once. If the download stops with a 401 error, accept the
-model's license on Hugging Face, run `export HF_TOKEN=<your token>`, and run
-the command again. If vLLM stops because the KV cache does not fit the
-context, set a shorter one on a fresh runtime:
+When you quit the terminal UI, vLLM keeps running in the background (log at
+`/content/vllm-gemma4.log`), so running the same command again reconnects right
+away. Optional environment variables: `MODEL_OVERRIDE`, `MAX_MODEL_LEN`,
+`HF_TOKEN` (if Hugging Face returns 401), `DISABLE_MTP=1`, and
+`OPENBATRANGS_NO_TUI=1` (start vLLM and exit, for notebook cells). For example,
+to shorten the context window on a fresh runtime:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/arpanpathak/openbatrangs/main/colab/gemma31b.sh | MAX_MODEL_LEN=131072 bash
+curl -fsSL https://raw.githubusercontent.com/arpanpathak/openbatrangs/main/colab/gdg_gemma31b_demo.sh | MAX_MODEL_LEN=131072 bash
 ```
 
 Files in `/content` disappear when the runtime ends, so commit and push your
