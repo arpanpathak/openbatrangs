@@ -4,12 +4,17 @@
 //! the text with pulldown-cmark and draws it as styled rows that fit a given
 //! width: headings, bold, italics, strikethrough, inline code, bullet and
 //! numbered lists (nested too), block quotes, links (text underlined, the URL
-//! dimmed after it), horizontal rules, tables, and fenced code highlighted by
-//! syntect.
+//! dimmed after it), horizontal rules, tables, maths, and fenced code
+//! highlighted by syntect.
 //!
 //! Every row is already wrapped, so the number of rows is the height on
 //! screen. With `highlight` off, code is left plain; the rows hold the same
 //! text and wrap the same way, which makes a cheap height measurement.
+//!
+//! Maths arrives as LaTeX and is rewritten into Unicode by [`super::math`].
+//! Tables are laid out to the available width: columns keep their natural
+//! width while the table fits, shrink once it does not, and wrap their cells
+//! inside the column instead of being cut mid-border.
 //!
 //! ## References
 //!
@@ -17,9 +22,10 @@
 //! - pulldown-cmark: <https://docs.rs/pulldown-cmark/>
 
 use super::chat::code_lines;
-use super::text::{spans_text, spans_width, wrap_spans};
+use super::math::render as render_math;
+use super::text::{spans_text, spans_width, wrap_spans, wrap_spans_words};
 use crate::terminal_text::strip_ansi;
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
@@ -32,6 +38,7 @@ pub(super) fn markdown_lines(text: &str, width: usize, highlight: bool) -> Vec<L
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_MATH
         | Options::ENABLE_FOOTNOTES;
     let mut writer = MarkdownWriter::new(width, highlight);
 
@@ -66,6 +73,8 @@ struct TableBuffer {
     rows: Vec<Vec<Vec<Span<'static>>>>,
     /// Cells of the row being read.
     row: Vec<Vec<Span<'static>>>,
+    /// Alignment of each column, from the header separator row.
+    alignments: Vec<Alignment>,
 }
 
 /// A link being read.
@@ -126,11 +135,9 @@ impl MarkdownWriter {
         match event {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
-            Event::Text(text)
-            | Event::Html(text)
-            | Event::InlineHtml(text)
-            | Event::InlineMath(text)
-            | Event::DisplayMath(text) => self.text(&text),
+            Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => self.text(&text),
+            Event::InlineMath(math) => self.inline_math(&math),
+            Event::DisplayMath(math) => self.display_math(&math),
             Event::Code(code) => self.inline_code(&code),
             Event::FootnoteReference(name) => self.text(&format!("[{name}]")),
             Event::SoftBreak | Event::HardBreak => self.flush_line(),
@@ -155,7 +162,7 @@ impl MarkdownWriter {
                 .styles
                 .push(Style::new().add_modifier(Modifier::CROSSED_OUT)),
             Tag::Link { dest_url, .. } => self.start_link(dest_url.to_string()),
-            Tag::Table(_alignments) => self.start_table(),
+            Tag::Table(alignments) => self.start_table(alignments),
             Tag::TableHead | Tag::TableRow => self.start_row(),
             // Paragraphs, images, footnotes, HTML and other containers need no
             // setup: their text arrives as text events.
@@ -223,6 +230,39 @@ impl MarkdownWriter {
         let style = self.style().patch(Style::new().fg(Color::Yellow));
 
         self.spans.push(Span::styled(code.to_string(), style));
+    }
+
+    /// Add inline maths: LaTeX becomes Unicode, toned apart from the prose.
+    fn inline_math(&mut self, source: &str) {
+        let style = self.style().patch(math_style());
+
+        self.spans.push(Span::styled(render_math(source), style));
+    }
+
+    /// Write display maths as its own centred block, blank rows around it.
+    fn display_math(&mut self, source: &str) {
+        self.flush_line();
+        self.blank_row();
+
+        for row in render_math(source).split('\n') {
+            self.push_centred(row);
+        }
+
+        self.blank_row();
+    }
+
+    /// Add one centred row, wrapped to the room beside the prefix.
+    fn push_centred(&mut self, text: &str) {
+        let prefix = self.line_prefix(false);
+        let room = self.width.saturating_sub(spans_width(&prefix));
+
+        for row in wrap_spans(vec![Span::styled(text.to_string(), math_style())], room) {
+            let padding = room.saturating_sub(spans_width(&row)) / 2;
+
+            self.rows.push(Line::from(
+                [prefix.clone(), vec![Span::raw(" ".repeat(padding))], row].concat(),
+            ));
+        }
     }
 
     /// Add a task-list checkbox.
@@ -355,10 +395,13 @@ impl MarkdownWriter {
             .push(Span::styled(format!(" ({})", link.url), url_style));
     }
 
-    /// Start collecting a table.
-    fn start_table(&mut self) {
+    /// Start collecting a table with the alignments of its columns.
+    fn start_table(&mut self, alignments: Vec<Alignment>) {
         self.flush_line();
-        self.table = TableBuffer::default();
+        self.table = TableBuffer {
+            alignments,
+            ..TableBuffer::default()
+        };
     }
 
     /// Start a table row.
@@ -380,17 +423,64 @@ impl MarkdownWriter {
         self.table.rows.push(row);
     }
 
-    /// Write the collected table with box-drawing borders.
+    /// Write the collected table, laid out to the available width.
     fn end_table(&mut self) {
         let table = std::mem::take(&mut self.table);
+        let columns = table.rows.iter().map(Vec::len).max().unwrap_or(0);
 
-        let widths = column_widths(&table.rows);
-        for line in table_rows(&table.rows, &widths) {
-            let prefix = self.line_prefix(false);
-            self.push_wrapped(prefix.clone(), prefix, line);
+        if columns == 0 {
+            return;
+        }
+
+        let prefix = self.line_prefix(false);
+        let available = self.width.saturating_sub(spans_width(&prefix));
+        let budget = available.saturating_sub(TABLE_FRAME + TABLE_COLUMN_FRAME * columns);
+
+        if budget < TABLE_MIN_COLUMN * columns {
+            // Too little room per column for a readable grid, so give each
+            // row its fields on their own lines instead.
+            self.push_stacked_table(&table);
+            self.blank_row();
+            return;
+        }
+
+        let widths = fit_widths(&column_widths(&table.rows, columns), budget);
+
+        for spans in table_rows(&table, &widths) {
+            self.rows.push(Line::from([prefix.clone(), spans].concat()));
         }
 
         self.blank_row();
+    }
+
+    /// Write a table too narrow for a grid as one `Header: value` line per
+    /// field, with the header row naming the fields.
+    fn push_stacked_table(&mut self, table: &TableBuffer) {
+        let headers = table.rows.first().cloned().unwrap_or_default();
+
+        for (index, row) in table.rows.iter().enumerate().skip(1) {
+            if index > 1 {
+                self.blank_row();
+            }
+
+            for (column, cell) in row.iter().enumerate() {
+                let label = headers
+                    .get(column)
+                    .map(|header| spans_text(header))
+                    .filter(|label| !label.is_empty())
+                    .unwrap_or_else(|| format!("Column {}", column + 1));
+                let mut spans = vec![Span::styled(
+                    format!("{label}: "),
+                    Style::new().fg(Color::Cyan),
+                )];
+
+                spans.extend(cell.iter().cloned());
+
+                let first_prefix = self.line_prefix(true);
+                let rest_prefix = self.line_prefix(false);
+                self.push_wrapped_words(first_prefix, rest_prefix, spans);
+            }
+        }
     }
 
     /// Write the current line, wrapped, with the quote and list prefixes.
@@ -445,9 +535,31 @@ impl MarkdownWriter {
         rest_prefix: Vec<Span<'static>>,
         spans: Vec<Span<'static>>,
     ) {
+        self.push_wrapped_with(first_prefix, rest_prefix, spans, wrap_spans);
+    }
+
+    /// Like [`Self::push_wrapped`], but breaking between words where it can.
+    fn push_wrapped_words(
+        &mut self,
+        first_prefix: Vec<Span<'static>>,
+        rest_prefix: Vec<Span<'static>>,
+        spans: Vec<Span<'static>>,
+    ) {
+        self.push_wrapped_with(first_prefix, rest_prefix, spans, wrap_spans_words);
+    }
+
+    /// Add `spans` wrapped by `wrap`, with a prefix for the first and the
+    /// remaining rows.
+    fn push_wrapped_with(
+        &mut self,
+        first_prefix: Vec<Span<'static>>,
+        rest_prefix: Vec<Span<'static>>,
+        spans: Vec<Span<'static>>,
+        wrap: fn(Vec<Span<'static>>, usize) -> Vec<Vec<Span<'static>>>,
+    ) {
         let room = self.width.saturating_sub(spans_width(&rest_prefix));
 
-        for (index, row) in wrap_spans(spans, room).into_iter().enumerate() {
+        for (index, row) in wrap(spans, room).into_iter().enumerate() {
             let prefix = row_prefix(index, &first_prefix, &rest_prefix);
             self.rows.push(Line::from([prefix, row].concat()));
         }
@@ -527,10 +639,8 @@ fn item_marker(level: &mut ListLevel) -> String {
     marker
 }
 
-/// The width of each table column: its widest cell.
-fn column_widths(rows: &[Vec<Vec<Span<'static>>>]) -> Vec<usize> {
-    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
-
+/// The width of each table column: its widest cell, never below one cell.
+fn column_widths(rows: &[Vec<Vec<Span<'static>>>], columns: usize) -> Vec<usize> {
     (0..columns)
         .map(|column| column_width(rows, column))
         .collect()
@@ -543,20 +653,112 @@ fn column_width(rows: &[Vec<Vec<Span<'static>>>], column: usize) -> usize {
         .map(|cell| spans_width(cell))
         .max()
         .unwrap_or(0)
+        .max(1)
 }
 
-/// The table as lines: a top border, the header, a rule, the body rows, and
-/// a bottom border.
-fn table_rows(rows: &[Vec<Vec<Span<'static>>>], widths: &[usize]) -> Vec<Vec<Span<'static>>> {
+/// `natural` widths cut down to `budget` cells, taking a cell at a time from
+/// whichever column is widest, so the columns stay in proportion and none
+/// drops below one cell.
+fn fit_widths(natural: &[usize], budget: usize) -> Vec<usize> {
+    let mut widths = natural.to_vec();
+    let mut total: usize = widths.iter().sum();
+
+    while total > budget {
+        let widest = widths
+            .iter()
+            .enumerate()
+            .filter(|(_column, width)| **width > 1)
+            .max_by_key(|(column, width)| (**width, std::cmp::Reverse(*column)))
+            .map(|(column, _width)| column);
+
+        let Some(column) = widest else { break };
+
+        widths[column] -= 1;
+        total -= 1;
+    }
+
+    widths
+}
+
+/// The table as lines: a top border, each row (wrapped inside its columns),
+/// the rule under the header, and a bottom border.
+fn table_rows(table: &TableBuffer, widths: &[usize]) -> Vec<Vec<Span<'static>>> {
     let mut lines = vec![border(widths, '┌', '┬', '┐')];
 
-    for (index, row) in rows.iter().enumerate() {
-        lines.push(table_row(row, widths));
+    for (index, row) in table.rows.iter().enumerate() {
+        lines.extend(row_lines(row, widths, &table.alignments));
         lines.extend(header_rule(index, widths));
     }
 
     lines.push(border(widths, '└', '┴', '┘'));
     lines
+}
+
+/// One table row: as many lines as its tallest wrapped cell, each padded and
+/// aligned, with a border bar between the columns.
+fn row_lines(
+    row: &[Vec<Span<'static>>],
+    widths: &[usize],
+    alignments: &[Alignment],
+) -> Vec<Vec<Span<'static>>> {
+    let cells: Vec<Vec<Vec<Span<'static>>>> = widths
+        .iter()
+        .enumerate()
+        .map(|(column, width)| {
+            let cell = row.get(column).cloned().unwrap_or_default();
+
+            wrap_spans_words(cell, *width)
+        })
+        .collect();
+    let height = cells.iter().map(Vec::len).max().unwrap_or(1);
+    let bar = Span::styled("│", Style::new().fg(Color::DarkGray));
+    let empty: Vec<Span<'static>> = Vec::new();
+
+    (0..height)
+        .map(|line| {
+            let mut spans = vec![bar.clone()];
+
+            for (column, width) in widths.iter().enumerate() {
+                let segment = cells[column].get(line).unwrap_or(&empty);
+
+                spans.push(Span::raw(" "));
+                spans.extend(aligned(segment, *width, alignment(alignments, column)));
+                spans.push(Span::raw(" "));
+                spans.push(bar.clone());
+            }
+
+            spans
+        })
+        .collect()
+}
+
+/// `segment` padded to `width`, aligned as the column header asked.
+fn aligned(segment: &[Span<'static>], width: usize, alignment: Alignment) -> Vec<Span<'static>> {
+    let slack = width.saturating_sub(spans_width(segment));
+    let (left, right) = match alignment {
+        Alignment::Right => (slack, 0),
+        Alignment::Center => (slack / 2, slack - slack / 2),
+        Alignment::None | Alignment::Left => (0, slack),
+    };
+
+    let mut spans = Vec::new();
+
+    if left > 0 {
+        spans.push(Span::raw(" ".repeat(left)));
+    }
+
+    spans.extend_from_slice(segment);
+
+    if right > 0 {
+        spans.push(Span::raw(" ".repeat(right)));
+    }
+
+    spans
+}
+
+/// The alignment of `column`, defaulting to left for a table that gave none.
+fn alignment(alignments: &[Alignment], column: usize) -> Alignment {
+    alignments.get(column).copied().unwrap_or(Alignment::None)
 }
 
 /// The rule under the header row; nothing under the other rows.
@@ -572,23 +774,21 @@ fn border(widths: &[usize], left: char, joint: char, right: char) -> Vec<Span<'s
     vec![Span::styled(line, Style::new().fg(Color::DarkGray))]
 }
 
-/// One table row: each cell padded to its column's width.
-fn table_row(row: &[Vec<Span<'static>>], widths: &[usize]) -> Vec<Span<'static>> {
-    let bar = Span::styled("│", Style::new().fg(Color::DarkGray));
-    let mut spans = vec![bar.clone()];
-
-    for (column, width) in widths.iter().enumerate() {
-        let cell = row.get(column).cloned().unwrap_or_default();
-        let padding = width.saturating_sub(spans_width(&cell));
-
-        spans.push(Span::raw(" "));
-        spans.extend(cell);
-        spans.push(Span::raw(" ".repeat(padding + 1)));
-        spans.push(bar.clone());
-    }
-
-    spans
+/// The style of maths: a tint of its own, and no italics, because some
+/// terminals draw italic as reverse video.
+fn math_style() -> Style {
+    Style::new().fg(Color::LightCyan)
 }
+
+/// Cells a table row spends before its first column, and after its last.
+const TABLE_FRAME: usize = 1;
+
+/// Cells each column spends besides its content: two spaces and one bar.
+const TABLE_COLUMN_FRAME: usize = 3;
+
+/// Narrowest column worth drawing as a grid; below it a table is written as
+/// one `Header: value` line per field instead.
+const TABLE_MIN_COLUMN: usize = 8;
 
 #[cfg(test)]
 mod tests {
@@ -727,6 +927,52 @@ mod tests {
     }
 
     #[test]
+    fn inline_math_becomes_unicode_without_its_delimiters() -> anyhow::Result<()> {
+        let lines = markdown_lines(
+            "Wilson: $\\hat{p} \\pm 1.96\\sqrt{\\hat{p}(1-\\hat{p})/n}$ and $x^2 + y_i$.",
+            60,
+            true,
+        );
+
+        assert_eq!(
+            texts(&lines),
+            ["Wilson: p\u{0302} ± 1.96√(p\u{0302}(1-p\u{0302})/n) and x² + yᵢ."]
+        );
+        assert_eq!(
+            style_of(&lines, "p\u{0302}").context("maths")?.fg,
+            Some(Color::LightCyan)
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn display_math_is_centred_between_blank_rows() {
+        let lines = markdown_lines("before\n\n$$\\frac{a}{b}$$\n\nafter", 21, true);
+
+        assert_eq!(
+            texts(&lines),
+            ["before", "", "         a/b", "", "after"],
+            "a/b centred in 21 cells"
+        );
+    }
+
+    #[test]
+    fn math_wraps_to_the_width_and_keeps_its_style() {
+        let lines = markdown_lines("$a + b + c + d + e$", 6, true);
+
+        assert!(lines.iter().all(|line| line.width() <= 6));
+        assert_eq!(texts(&lines).concat().replace(' ', ""), "a+b+c+d+e");
+        assert!(
+            lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .filter(|span| !span.content.is_empty())
+                .all(|span| span.style.fg == Some(Color::LightCyan))
+        );
+    }
+
+    #[test]
     fn tables_get_borders_and_padded_cells() {
         let lines = markdown_lines("| a | bb |\n|---|---|\n| ccc | d |", 40, true);
 
@@ -739,6 +985,82 @@ mod tests {
                 "│ ccc │ d  │",
                 "└─────┴────┘",
             ]
+        );
+    }
+
+    #[test]
+    fn a_table_wider_than_the_row_fits_and_keeps_its_frame() -> anyhow::Result<()> {
+        let table =
+            "| Characteristic | Requirement ID |\n|---|---|\n| Functional suitability | REQ-001 |";
+
+        for width in [24, 32, 40, 80, 120] {
+            let lines = markdown_lines(table, width, true);
+            let rows = texts(&lines);
+
+            assert!(
+                lines.iter().all(|line| line.width() <= width),
+                "no row is wider than {width}"
+            );
+
+            if rows[0].starts_with('┌') {
+                let grid_width = rows[0].chars().count();
+
+                assert!(lines.iter().all(|line| line.width() == grid_width));
+                assert!(rows[0].ends_with('┐'));
+                assert!(rows.last().context("last row")?.ends_with('┘'));
+                assert!(
+                    rows.iter()
+                        .filter(|row| row.starts_with('│'))
+                        .all(|row| { row.ends_with('│') && row.matches('│').count() == 3 })
+                );
+            }
+        }
+
+        // With room to spare the cells keep their words whole.
+        let rows = texts(&markdown_lines(table, 80, true));
+
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("Functional suitability"))
+        );
+        assert!(rows.iter().any(|row| row.contains("REQ-001")));
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_cell_word_wider_than_its_column_keeps_every_character() {
+        let table = "| id | note |\n|---|---|\n| REQ-001-ALPHA-LONG-IDENTIFIER | ok |";
+        let lines = markdown_lines(table, 32, true);
+
+        let cells: String = texts(&lines)
+            .iter()
+            .filter_map(|row| row.split('│').nth(1))
+            .flat_map(|cell| cell.chars())
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+
+        assert!(lines.iter().all(|line| line.width() <= 32));
+        assert_eq!(cells, "idREQ-001-ALPHA-LONG-IDENTIFIER");
+    }
+
+    #[test]
+    fn column_alignment_is_honoured() {
+        let table = "| left | centre | right |\n|:--|:-:|--:|\n| a | b | 1 |";
+
+        let rows = texts(&markdown_lines(table, 40, true));
+
+        assert_eq!(rows[1], "│ left │ centre │ right │");
+        assert_eq!(rows[3], "│ a    │   b    │     1 │");
+    }
+
+    #[test]
+    fn a_table_too_narrow_for_a_grid_lists_its_fields() {
+        let table = "| Kind | Check |\n|---|---|\n| Unit | Test |";
+
+        assert_eq!(
+            texts(&markdown_lines(table, 18, true)),
+            ["Kind: Unit", "Check: Test"]
         );
     }
 

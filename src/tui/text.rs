@@ -126,6 +126,165 @@ pub(crate) fn wrap_spans(
     rows.finish()
 }
 
+/// Wrap styled `spans` at spaces, so words stay whole, falling back to a hard
+/// break only for a word that is wider than a row on its own. Empty input
+/// gives one empty row.
+///
+/// Table cells use this: a hard break inside `Characteristic` reads as a
+/// rendering bug, while a break between words does not.
+pub(crate) fn wrap_spans_words(
+    spans: Vec<Span<'static>>,
+    max_text_width: usize,
+) -> Vec<Vec<Span<'static>>> {
+    let graphemes = styled_graphemes(&spans);
+    let mut rows = WordRows::new(max_text_width.max(1));
+    let mut index = 0;
+
+    while index < graphemes.len() {
+        let word_start = index;
+        index = skip_while(&graphemes, index, false);
+        let word = &graphemes[word_start..index];
+
+        let space_start = index;
+        index = skip_while(&graphemes, index, true);
+
+        rows.add_word(word, &graphemes[space_start..index]);
+    }
+
+    rows.finish()
+}
+
+/// Every grapheme of `spans` with the style it was drawn in.
+fn styled_graphemes(spans: &[Span<'_>]) -> Vec<(String, Style)> {
+    spans
+        .iter()
+        .flat_map(|span| {
+            span.content
+                .graphemes(true)
+                .map(|grapheme| (grapheme.to_string(), span.style))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The index after the run of spaces (when `spaces`) or non-spaces that
+/// starts at `from`.
+fn skip_while(graphemes: &[(String, Style)], from: usize, spaces: bool) -> usize {
+    let mut index = from;
+
+    while graphemes
+        .get(index)
+        .is_some_and(|(grapheme, _style)| grapheme.starts_with(' ') == spaces)
+    {
+        index += 1;
+    }
+
+    index
+}
+
+/// The width of `graphemes`, in cells.
+fn graphemes_width(graphemes: &[(String, Style)]) -> usize {
+    graphemes
+        .iter()
+        .map(|(grapheme, _style)| grapheme.as_str().width())
+        .sum()
+}
+
+/// Rows built by wrapping at word boundaries.
+struct WordRows {
+    /// Width of a row, in cells.
+    max_text_width: usize,
+    /// Rows that are already full.
+    full_rows: Vec<Vec<Span<'static>>>,
+    /// The row being filled.
+    row: Vec<Span<'static>>,
+    /// Display width of `row` in cells.
+    row_width: usize,
+}
+
+impl WordRows {
+    /// No rows yet.
+    fn new(max_text_width: usize) -> Self {
+        Self {
+            max_text_width,
+            full_rows: Vec::new(),
+            row: Vec::new(),
+            row_width: 0,
+        }
+    }
+
+    /// Add a word and the spaces that follow it.
+    fn add_word(&mut self, word: &[(String, Style)], spaces: &[(String, Style)]) {
+        let word_width = graphemes_width(word);
+
+        // Start a row when the word would not fit after what is already there.
+        if self.row_width > 0 && self.row_width + word_width > self.max_text_width {
+            self.break_row();
+        }
+
+        for (grapheme, style) in word {
+            self.push_fitting(grapheme, *style);
+        }
+
+        if self.row_width + graphemes_width(spaces) <= self.max_text_width {
+            for (grapheme, style) in spaces {
+                self.append(grapheme, *style);
+            }
+        }
+    }
+
+    /// Add one grapheme, breaking the row first when even it does not fit.
+    fn push_fitting(&mut self, grapheme: &str, style: Style) {
+        if !fits_on_row(self.row_width, grapheme.width(), self.max_text_width) {
+            self.break_row();
+        }
+
+        self.append(grapheme, style);
+    }
+
+    /// Append `grapheme` to the last span when it has the same style, else
+    /// start a new span.
+    fn append(&mut self, grapheme: &str, style: Style) {
+        self.row_width += grapheme.width();
+
+        match self.row.last_mut().filter(|last| last.style == style) {
+            Some(last) => last.content.to_mut().push_str(grapheme),
+            None => self.row.push(Span::styled(grapheme.to_string(), style)),
+        }
+    }
+
+    /// Finish the current row, dropping the spaces it ends with.
+    fn break_row(&mut self) {
+        while let Some(last) = self.row.last_mut() {
+            let kept_len = last.content.trim_end().len();
+
+            if kept_len == last.content.len() {
+                break;
+            }
+
+            let kept: String = last.content[..kept_len].to_string();
+            let becomes_empty = kept.is_empty();
+
+            last.content = kept.into();
+
+            if !becomes_empty {
+                break;
+            }
+
+            self.row.pop();
+        }
+
+        self.full_rows.push(std::mem::take(&mut self.row));
+        self.row_width = 0;
+    }
+
+    /// All rows, including the last partly filled one.
+    fn finish(mut self) -> Vec<Vec<Span<'static>>> {
+        self.break_row();
+        self.full_rows
+    }
+}
+
 /// The display width of `spans`, in cells.
 pub(crate) fn spans_width(spans: &[Span<'_>]) -> usize {
     spans.iter().map(|span| span.content.width()).sum()
@@ -269,6 +428,39 @@ fn command_separator(terminal: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_wrapping_breaks_between_words_and_drops_end_of_row_spaces() {
+        let rows = wrap_spans_words(vec![Span::raw("Functional suitability")], 12);
+        let texts: Vec<String> = rows.iter().map(|row| spans_text(row)).collect();
+
+        assert_eq!(texts, ["Functional", "suitability"]);
+        assert_eq!(
+            wrap_spans_words(vec![Span::raw("a b")], 10),
+            vec![vec![Span::raw("a b")]]
+        );
+        assert_eq!(wrap_spans_words(Vec::new(), 4), vec![Vec::new()]);
+    }
+
+    #[test]
+    fn a_word_wider_than_the_row_is_broken_and_kept_whole() {
+        let rows = wrap_spans_words(vec![Span::raw("abcdefgh")], 3);
+        let texts: Vec<String> = rows.iter().map(|row| spans_text(row)).collect();
+
+        assert_eq!(texts, ["abc", "def", "gh"]);
+    }
+
+    #[test]
+    fn word_wrapping_keeps_each_graphemes_style() {
+        let bold = Style::new().add_modifier(ratatui::style::Modifier::BOLD);
+        let spans = vec![Span::raw("ab "), Span::styled("cd", bold)];
+
+        let rows = wrap_spans_words(spans, 3);
+
+        assert_eq!(spans_text(&rows[0]), "ab");
+        assert_eq!(spans_text(&rows[1]), "cd");
+        assert_eq!(rows[1][0].style, bold, "the style travels with the word");
+    }
 
     #[test]
     fn styled_spans_wrap_and_keep_their_styles() {
