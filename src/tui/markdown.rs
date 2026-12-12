@@ -428,6 +428,7 @@ impl MarkdownWriter {
         let table = std::mem::take(&mut self.table);
         let columns = table.rows.iter().map(Vec::len).max().unwrap_or(0);
 
+        // A table always has a header row; this only guards malformed input.
         if columns == 0 {
             return;
         }
@@ -989,31 +990,29 @@ mod tests {
     }
 
     #[test]
-    fn a_table_wider_than_the_row_fits_and_keeps_its_frame() -> anyhow::Result<()> {
+    fn a_table_wider_than_the_row_fits_and_keeps_its_frame() {
         let table =
             "| Characteristic | Requirement ID |\n|---|---|\n| Functional suitability | REQ-001 |";
 
         for width in [24, 32, 40, 80, 120] {
             let lines = markdown_lines(table, width, true);
             let rows = texts(&lines);
+            let grid_width = rows[0].chars().count();
 
+            assert!(rows[0].starts_with('┌'), "width {width} is a grid");
             assert!(
                 lines.iter().all(|line| line.width() <= width),
                 "no row is wider than {width}"
             );
-
-            if rows[0].starts_with('┌') {
-                let grid_width = rows[0].chars().count();
-
-                assert!(lines.iter().all(|line| line.width() == grid_width));
-                assert!(rows[0].ends_with('┐'));
-                assert!(rows.last().context("last row")?.ends_with('┘'));
-                assert!(
-                    rows.iter()
-                        .filter(|row| row.starts_with('│'))
-                        .all(|row| { row.ends_with('│') && row.matches('│').count() == 3 })
-                );
-            }
+            assert!(lines.iter().all(|line| line.width() == grid_width));
+            assert!(rows[0].ends_with('┐'));
+            assert!(rows[rows.len() - 1].ends_with('┘'));
+            assert!(rows.iter().any(|row| row.starts_with('│')));
+            assert!(
+                rows.iter()
+                    .filter(|row| row.starts_with('│'))
+                    .all(|row| row.ends_with('│') && row.matches('│').count() == 3)
+            );
         }
 
         // With room to spare the cells keep their words whole.
@@ -1024,8 +1023,18 @@ mod tests {
                 .any(|row| row.contains("Functional suitability"))
         );
         assert!(rows.iter().any(|row| row.contains("REQ-001")));
+    }
 
-        Ok(())
+    #[test]
+    fn a_table_too_narrow_for_any_grid_never_draws_a_border() {
+        let table =
+            "| Characteristic | Requirement ID |\n|---|---|\n| Functional suitability | REQ-001 |";
+        let rows = texts(&markdown_lines(table, 20, true));
+
+        assert!(rows.iter().all(|row| row.chars().count() <= 20));
+        assert!(rows.iter().all(|row| !row.contains('│')));
+        assert!(rows.iter().any(|row| row.starts_with("Characteristic:")));
+        assert!(rows.iter().any(|row| row.starts_with("Requirement ID:")));
     }
 
     #[test]
@@ -1056,11 +1065,27 @@ mod tests {
 
     #[test]
     fn a_table_too_narrow_for_a_grid_lists_its_fields() {
-        let table = "| Kind | Check |\n|---|---|\n| Unit | Test |";
+        let table = "| Kind | Check |\n|---|---|\n| Unit | Test |\n| Trip | Review |";
 
         assert_eq!(
             texts(&markdown_lines(table, 18, true)),
-            ["Kind: Unit", "Check: Test"]
+            [
+                "Kind: Unit",
+                "Check: Test",
+                "",
+                "Kind: Trip",
+                "Check: Review"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_stacked_field_without_a_header_gets_a_column_label() {
+        let table = "| Kind | |\n|---|---|\n| Unit | Test |";
+
+        assert_eq!(
+            texts(&markdown_lines(table, 18, true)),
+            ["Kind: Unit", "Column 2: Test"]
         );
     }
 

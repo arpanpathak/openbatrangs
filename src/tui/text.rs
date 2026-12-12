@@ -226,10 +226,13 @@ impl WordRows {
             self.push_fitting(grapheme, *style);
         }
 
-        if self.row_width + graphemes_width(spaces) <= self.max_text_width {
-            for (grapheme, style) in spaces {
-                self.append(grapheme, *style);
+        // Keep the spacing unless it would overflow; `break_row` would drop it.
+        for (grapheme, style) in spaces {
+            if !fits_on_row(self.row_width, grapheme.width(), self.max_text_width) {
+                break;
             }
+
+            self.append(grapheme, *style);
         }
     }
 
@@ -460,6 +463,40 @@ mod tests {
         assert_eq!(spans_text(&rows[0]), "ab");
         assert_eq!(spans_text(&rows[1]), "cd");
         assert_eq!(rows[1][0].style, bold, "the style travels with the word");
+    }
+
+    #[test]
+    fn a_space_that_would_overflow_the_row_is_dropped() {
+        // A word fills the row exactly, so the space after it cannot be kept.
+        let filled = wrap_spans_words(vec![Span::raw("abcdefghij kl")], 10);
+
+        assert_eq!(
+            filled.iter().map(|row| spans_text(row)).collect::<Vec<_>>(),
+            ["abcdefghij", "kl"]
+        );
+
+        // The same when the space only just fits and the next word does not.
+        let tight = wrap_spans_words(vec![Span::raw("abcd efgh ij")], 10);
+
+        assert_eq!(
+            tight.iter().map(|row| spans_text(row)).collect::<Vec<_>>(),
+            ["abcd efgh", "ij"]
+        );
+    }
+
+    #[test]
+    fn a_trailing_whitespace_span_is_removed_with_its_row() {
+        let bold = Style::new().add_modifier(ratatui::style::Modifier::BOLD);
+        let spans = vec![Span::styled("abcd", bold), Span::raw(" "), Span::raw("ef")];
+
+        let rows = wrap_spans_words(spans, 5);
+
+        // The space is its own span, so the row keeps the bold word and the
+        // empty span is dropped rather than left behind.
+        assert_eq!(spans_text(&rows[0]), "abcd");
+        assert_eq!(rows[0].len(), 1);
+        assert_eq!(rows[0][0].style, bold);
+        assert_eq!(spans_text(&rows[1]), "ef");
     }
 
     #[test]
