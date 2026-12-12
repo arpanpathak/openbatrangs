@@ -34,9 +34,8 @@ use super::{
 };
 use crate::constants::agent::{
     BROKEN_CALL_NOTE, CHARS_PER_TOKEN, CONTEXT_RESERVE_TOKENS, CUT_REPLY_NOTE, EMPTY_TURN_NUDGE,
-    MAX_OUTPUT_TOKENS, MIN_OUTPUT_TOKENS, MIN_TOOL_RESULT_CHARS,
-    NATIVE_SYSTEM_PROMPT, PROMISE_NOTE, PROMISE_PHRASES, RUNAWAY_NOTE, TOOL_CHOICE_AUTO,
-    TOOL_CHOICE_REQUIRED,
+    MAX_OUTPUT_TOKENS, MIN_OUTPUT_TOKENS, MIN_TOOL_RESULT_CHARS, NATIVE_SYSTEM_PROMPT,
+    PROMISE_NOTE, PROMISE_PHRASES, RUNAWAY_NOTE, TOOL_CHOICE_AUTO, TOOL_CHOICE_REQUIRED,
 };
 use crate::ollama::{Delta, OllamaClient, ToolCallDelta};
 use crate::sampling::Sampling;
@@ -2262,7 +2261,9 @@ mod tests {
         ] {
             let properties = tools
                 .iter()
-                .find(|tool| tool.pointer("/function/name").and_then(Value::as_str) == Some(tool_name))
+                .find(|tool| {
+                    tool.pointer("/function/name").and_then(Value::as_str) == Some(tool_name)
+                })
                 .and_then(|tool| tool.pointer("/function/parameters/properties"))
                 .and_then(Value::as_object)
                 .unwrap_or_else(|| panic!("{tool_name} properties missing"));
