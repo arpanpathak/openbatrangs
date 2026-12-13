@@ -1,6 +1,6 @@
 //! # LaTeX maths to Unicode text
 //!
-//! Models write formulas as LaTeX, inline in `$…$` and as `$$…$$` blocks. A
+//! Models write formulas as LaTeX, inline in `$...$` and as `$$...$$` blocks. A
 //! terminal has no typesetting engine, so [`render`] rewrites the constructs
 //! that carry most of the meaning into Unicode: Greek letters, operators and
 //! relations, accents, fractions, roots, and super- and subscripts.
@@ -42,7 +42,7 @@ impl Renderer {
         self.render_until(None).trim().to_string()
     }
 
-    /// Render until the end, or until `stop` — the `}` closing a group.
+    /// Render until the end, or until `stop`, the `}` that closes a group.
     fn render_until(&mut self, stop: Option<char>) -> String {
         let mut out = String::new();
 
@@ -183,7 +183,7 @@ impl Renderer {
         }
     }
 
-    /// Keep the delimiter of a `\left…\right…` pair, dropping a `\left.`.
+    /// Keep the delimiter of a `\left...\right...` pair, dropping a `\left.`.
     fn delimiter(&mut self, out: &mut String) {
         match self.chars.get(self.pos).copied() {
             Some('\\') => self.command(out),
