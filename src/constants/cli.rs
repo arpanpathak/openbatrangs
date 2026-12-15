@@ -13,9 +13,10 @@ pub const THOR_KEY_FILE: &str = ".config/thor-chat/api-key";
 /// Default minimum acceptable context window for auto model selection.
 pub const DEFAULT_MIN_CONTEXT: usize = 8_192;
 
-/// Default SearXNG endpoint the web tools search when neither `--searxng-url`
-/// nor `OPENBATRANGS_SEARXNG_URL` is set.
-pub const DEFAULT_SEARXNG_URL: &str = "http://127.0.0.1:8888";
+/// Default SearXNG endpoint the web tools search when neither `--searxng-url`,
+/// `OPENBATRANGS_SEARXNG_URL`, nor `search_engine_url` in `config.toml` is set.
+/// Falls back to the Thor Tailscale agent (`THOR_OPENAI_URL`).
+pub const DEFAULT_SEARXNG_URL: &str = THOR_OPENAI_URL;
 
 /// Name of the openbatrangs folder in the user config folder.
 pub const CONFIG_FOLDER_NAME: &str = "openbatrangs";

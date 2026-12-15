@@ -83,25 +83,36 @@ pub(crate) fn agent_run_config(cli: &Cli) -> AgentRunConfig {
     }
 }
 
-/// The SearXNG endpoint: the flag first, the environment second, the Thor's
-/// agent with `--thor`, localhost last.
+/// The SearXNG endpoint: `--searxng-url` / `OPENBATRANGS_SEARXNG_URL` first,
+/// `search_engine_url` from `config.toml` second, and the Thor Tailscale
+/// default (`DEFAULT_SEARXNG_URL`) last.
 pub(crate) fn searxng_url(cli: &Cli) -> String {
-    let fallback = if cli.thor {
-        THOR_OPENAI_URL
-    } else {
-        DEFAULT_SEARXNG_URL
-    };
-
     cli.searxng_url
         .as_deref()
-        .unwrap_or(fallback)
+        .unwrap_or(DEFAULT_SEARXNG_URL)
         .trim_end_matches('/')
         .to_string()
 }
 
-/// The key a search sends: the Thor's access key when `--thor` searches through
-/// the Thor's agent, nothing for a SearXNG named by flag or environment.
+/// The key a search sends: `--api-key-file` when searching through Thor, else
+/// the matching provider's `api_key` from `config.toml`, else the Thor key
+/// file under `$HOME` when searching through Thor.
 pub(crate) fn search_key(cli: &Cli) -> Option<String> {
+    if searches_through_thor(cli)
+        && let Some(key_file) = &cli.api_key_file
+    {
+        return read_trimmed_key(key_file);
+    }
+
+    if let Some(config_key) = cli
+        .config_search_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        return Some(config_key.to_string());
+    }
+
     if !searches_through_thor(cli) {
         return None;
     }
@@ -109,20 +120,25 @@ pub(crate) fn search_key(cli: &Cli) -> Option<String> {
     thor_key(cli, home_directory())
 }
 
-/// Whether web searches go to the Thor's agent: `--thor` without a SearXNG
-/// address of its own.
+/// Whether web searches go to the Thor's agent: either by default fallback or
+/// by explicit configuration pointing to `THOR_OPENAI_URL`.
 fn searches_through_thor(cli: &Cli) -> bool {
-    cli.searxng_url.is_none() && cli.thor
+    searxng_url(cli) == THOR_OPENAI_URL
 }
 
 /// The Thor's access key, without surrounding whitespace, or `None` when the
 /// key file cannot be read.
 fn thor_key(cli: &Cli, home: Option<PathBuf>) -> Option<String> {
     let key_file = thor_key_file(cli, home)?;
+    read_trimmed_key(&key_file)
+}
 
-    std::fs::read_to_string(key_file)
+/// Read a key file and trim surrounding whitespace, or `None` when unreadable.
+fn read_trimmed_key(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path)
         .ok()
         .map(|key| key.trim().to_string())
+        .filter(|key| !key.is_empty())
 }
 
 /// The file holding the Thor's access key: `--api-key-file`, else
@@ -203,14 +219,15 @@ mod tests {
     }
 
     #[test]
-    fn searxng_url_defaults_to_localhost_and_trims_the_trailing_slash() {
+    fn searxng_url_defaults_to_thor_and_trims_the_trailing_slash() {
         let cli = Cli::parse_from(["openbatrangs"]);
 
-        assert_eq!(agent_run_config(&cli).searxng_url, DEFAULT_SEARXNG_URL);
+        assert_eq!(agent_run_config(&cli).searxng_url, THOR_OPENAI_URL);
 
         let flagged = Cli::parse_from(["openbatrangs", "--searxng-url", "http://thor:8080/"]);
 
         assert_eq!(agent_run_config(&flagged).searxng_url, "http://thor:8080");
+        assert_eq!(agent_run_config(&flagged).search_key, None);
     }
 
     #[test]
@@ -231,14 +248,19 @@ mod tests {
     }
 
     #[test]
-    fn thor_search_sends_the_key_from_the_key_file() -> anyhow::Result<()> {
+    fn search_sends_matching_provider_key_or_key_file() -> anyhow::Result<()> {
+        let mut from_config = Cli::parse_from(["openbatrangs"]);
+        from_config.config_search_key = Some("config-secret".to_string());
+        assert_eq!(search_key(&from_config), Some("config-secret".to_string()));
+
         let directory = crate::test_support::unique_temp_dir("openbatrangs-search-key");
         let key_file = directory.join("api-key");
         std::fs::write(&key_file, "  secret\n")?;
         let key_arg = key_file.display().to_string();
-        let cli = Cli::parse_from(["openbatrangs", "--thor", "--api-key-file", &key_arg]);
+        let mut flagged = Cli::parse_from(["openbatrangs", "--thor", "--api-key-file", &key_arg]);
+        flagged.config_search_key = Some("config-secret".to_string());
 
-        assert_eq!(search_key(&cli), Some("secret".to_string()));
+        assert_eq!(search_key(&flagged), Some("secret".to_string()));
         Ok(())
     }
 

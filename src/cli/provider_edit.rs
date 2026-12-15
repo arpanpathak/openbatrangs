@@ -104,6 +104,28 @@ pub(crate) fn save_settings(
     })
 }
 
+/// Save `search_engine_url` at the top level of the config file at `path`.
+pub(crate) fn set_search_engine_url(path: &Path, url: &str) -> Result<()> {
+    let trimmed = url.trim().trim_end_matches('/');
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        bail!("search engine URL `{url}` must start with `http://` or `https://`");
+    }
+
+    edit_config(path, |document| {
+        document.insert(SEARCH_ENGINE_URL_KEY, value(trimmed));
+        Ok(())
+    })
+}
+
+/// Remove `search_engine_url` from the config file at `path` so searches fall
+/// back to the built-in Thor Tailscale default.
+pub(crate) fn clear_search_engine_url(path: &Path) -> Result<()> {
+    edit_config(path, |document| {
+        document.remove(SEARCH_ENGINE_URL_KEY);
+        Ok(())
+    })
+}
+
 /// Parse the file at `path` (empty when missing), apply `edit`, and write
 /// the document back, readable by its owner only.
 fn edit_config(path: &Path, edit: impl FnOnce(&mut DocumentMut) -> Result<()>) -> Result<()> {
