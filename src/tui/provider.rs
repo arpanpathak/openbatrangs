@@ -82,9 +82,6 @@ impl App {
             choices.push(ProviderChoice::LocalOllama);
         }
 
-        rows.push(format!("Search engine…  ({})", self.run_config.searxng_url));
-        choices.push(ProviderChoice::SearchEngine);
-
         self.open_picker_for(rows, PickerPurpose::Provider(choices));
     }
 
@@ -126,12 +123,11 @@ impl App {
                 url: None,
             }),
             ProviderChoice::Own => self.ask_provider_form(ProviderForm::Name),
-            ProviderChoice::SearchEngine => self.ask_provider_form(ProviderForm::SearchEngine),
         }
     }
 
     /// Show the question of `step`; the next input line answers it.
-    fn ask_provider_form(&mut self, step: ProviderForm) {
+    pub(super) fn ask_provider_form(&mut self, step: ProviderForm) {
         let question = match &step {
             ProviderForm::Name => "Name for the server, then Enter (Ctrl+C cancels):".to_string(),
             ProviderForm::Url { name } => {
@@ -359,8 +355,7 @@ mod tests {
             rows(&plain),
             vec![
                 "Add a provider…".to_string(),
-                format!("Local Ollama ({DEFAULT_OLLAMA_URL})"),
-                format!("Search engine…  ({DEFAULT_SEARXNG_URL})"),
+                format!("Local Ollama ({DEFAULT_OLLAMA_URL})")
             ]
         );
         assert!(!chosen.is_showing_picker());
@@ -379,10 +374,9 @@ mod tests {
         assert_eq!(
             rows(&app),
             vec![
-                "deepseek  https://api.deepseek.com/v1".to_string(),
-                "home-gpu  http://192.168.1.20:8000/v1".to_string(),
-                "Add a provider…".to_string(),
-                format!("Search engine…  ({DEFAULT_SEARXNG_URL})"),
+                "deepseek  https://api.deepseek.com/v1",
+                "home-gpu  http://192.168.1.20:8000/v1",
+                "Add a provider…",
             ]
         );
         Ok(())
@@ -675,11 +669,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn search_engine_row_configures_and_resets_url() -> anyhow::Result<()> {
+    async fn search_engine_setting_configures_and_resets_url() -> anyhow::Result<()> {
         let mut app = app_with_config(&format!(
             "[thor]\nurl = \"{DEFAULT_SEARXNG_URL}\"\napi_key = \"thor-secret\"\n"
         ))?;
-        app.open_provider_picker();
+
+        app.open_settings();
         press(&mut app, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]).await?;
         type_text(&mut app, "http://10.0.0.5:8888/").await?;
         press(&mut app, &[KeyCode::Enter]).await?;
@@ -693,7 +688,7 @@ mod tests {
             Some("http://10.0.0.5:8888")
         );
 
-        app.open_provider_picker();
+        app.open_settings();
         press(&mut app, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]).await?;
         press(&mut app, &[KeyCode::Enter]).await?;
 
@@ -701,7 +696,7 @@ mod tests {
         assert_eq!(app.run_config.search_key.as_deref(), Some("thor-secret"));
         assert_eq!(ConfigFile::load(&app.config_path)?.search_engine_url, None);
 
-        app.open_provider_picker();
+        app.open_settings();
         press(&mut app, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]).await?;
         type_text(&mut app, "not-a-url").await?;
         press(&mut app, &[KeyCode::Enter]).await?;

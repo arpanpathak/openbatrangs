@@ -68,8 +68,6 @@ pub(super) enum ProviderChoice {
     BuiltIn(&'static str),
     /// Add a server of your own: a name, a URL and a key are asked for.
     Own,
-    /// Configure `search_engine_url` in `config.toml` (empty resets to default).
-    SearchEngine,
 }
 
 impl PickerState {

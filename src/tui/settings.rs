@@ -15,6 +15,7 @@
 //! do nothing while it is open.
 
 use super::app::{ActiveModal, App};
+use super::provider::ProviderForm;
 use crate::sampling::Sampling;
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
@@ -29,14 +30,26 @@ pub(super) enum SettingsRow {
     Temperature,
     /// Thinking on or off.
     Thinking,
+    /// The search engine URL (`search_engine_url` in `config.toml`).
+    Search,
 }
 
 impl SettingsRow {
-    /// The other row; the dialog has two.
-    fn other(self) -> Self {
+    /// The row below this one, wrapping to the top.
+    fn next(self) -> Self {
         match self {
             Self::Temperature => Self::Thinking,
+            Self::Thinking => Self::Search,
+            Self::Search => Self::Temperature,
+        }
+    }
+
+    /// The row above this one, wrapping to the bottom.
+    fn previous(self) -> Self {
+        match self {
+            Self::Temperature => Self::Search,
             Self::Thinking => Self::Temperature,
+            Self::Search => Self::Thinking,
         }
     }
 }
@@ -44,15 +57,19 @@ impl SettingsRow {
 /// What a key does in the settings dialog.
 #[derive(Debug, PartialEq, Eq)]
 enum SettingsKey {
-    /// ↑ or ↓: choose the other setting.
-    Switch,
+    /// ↑: choose the row above.
+    Previous,
+    /// ↓ or Tab: choose the row below.
+    Next,
     /// ←: lower the temperature, or turn thinking off or on.
     Lower,
     /// →: raise the temperature, or turn thinking off or on.
     Raise,
     /// `a`: use the model card's temperature.
     Auto,
-    /// Esc or Enter: close the dialog.
+    /// Enter: edit search engine URL when on `Search`, otherwise close.
+    Confirm,
+    /// Esc: close the dialog.
     Close,
     /// Any other key.
     Nothing,
@@ -73,13 +90,19 @@ const SERVER_TEMPERATURE: f64 = 1.0;
 const SLIDER_CELLS: usize = 20;
 
 /// Width and height of the dialog, borders included.
-const DIALOG_SIZE: (u16, u16) = (60, 8);
+const DIALOG_SIZE: (u16, u16) = (60, 9);
 
 /// Line of the temperature row, counted from the dialog's top border.
 const TEMPERATURE_LINE: u16 = 2;
 
 /// Line of the thinking row, counted from the dialog's top border.
 const THINKING_LINE: u16 = 3;
+
+/// Line of the search engine row, counted from the dialog's top border.
+const SEARCH_LINE: u16 = 4;
+
+/// Maximum visible characters for the search URL inside the settings dialog.
+const MAX_SEARCH_URL_CHARS: usize = 39;
 
 /// Column of the slider's first cell, counted from the dialog's left border:
 /// the border, then the 16-cell label.
@@ -88,11 +111,13 @@ const SLIDER_COLUMN: u16 = 17;
 /// The action of `key` in the dialog.
 fn settings_key(key: &KeyEvent) -> SettingsKey {
     match key.code {
-        KeyCode::Up | KeyCode::Down | KeyCode::Tab => SettingsKey::Switch,
+        KeyCode::Up => SettingsKey::Previous,
+        KeyCode::Down | KeyCode::Tab => SettingsKey::Next,
         KeyCode::Left => SettingsKey::Lower,
         KeyCode::Right => SettingsKey::Raise,
         KeyCode::Char('a') => SettingsKey::Auto,
-        KeyCode::Esc | KeyCode::Enter => SettingsKey::Close,
+        KeyCode::Enter => SettingsKey::Confirm,
+        KeyCode::Esc => SettingsKey::Close,
         _ => SettingsKey::Nothing,
     }
 }
@@ -106,12 +131,24 @@ impl App {
     /// Apply a key pressed while the settings dialog is open.
     pub(super) fn handle_settings_key(&mut self, key: KeyEvent) {
         match settings_key(&key) {
-            SettingsKey::Switch => self.switch_settings_row(),
+            SettingsKey::Previous => self.move_settings_row(SettingsRow::previous),
+            SettingsKey::Next => self.move_settings_row(SettingsRow::next),
             SettingsKey::Lower => self.change_setting(-TEMPERATURE_STEP),
             SettingsKey::Raise => self.change_setting(TEMPERATURE_STEP),
             SettingsKey::Auto => self.run_config.temperature = None,
+            SettingsKey::Confirm => self.confirm_settings(),
             SettingsKey::Close => self.close_settings(),
             SettingsKey::Nothing => {}
+        }
+    }
+
+    /// Edit the search engine URL when `Search` is selected, else close the dialog.
+    fn confirm_settings(&mut self) {
+        let edit_search = self.settings_row() == Some(SettingsRow::Search);
+        self.close_settings();
+
+        if edit_search {
+            self.ask_provider_form(ProviderForm::SearchEngine);
         }
     }
 
@@ -130,21 +167,26 @@ impl App {
 
         match (area.contains(cell), event.kind) {
             (false, _) => {}
-            (true, MouseEventKind::ScrollUp) => self.choose_settings_row(SettingsRow::Temperature),
-            (true, MouseEventKind::ScrollDown) => self.choose_settings_row(SettingsRow::Thinking),
+            (true, MouseEventKind::ScrollUp) => self.move_settings_row(SettingsRow::previous),
+            (true, MouseEventKind::ScrollDown) => self.move_settings_row(SettingsRow::next),
             (true, MouseEventKind::Down(MouseButton::Left)) => self.click_settings(area, cell),
             (true, _) => {}
         }
     }
 
     /// Choose and change the row under `cell` of the dialog drawn in `area`:
-    /// flip thinking, or move the temperature to the slider cell clicked.
+    /// flip thinking, move the temperature to the slider cell clicked, or edit
+    /// the search engine URL.
     fn click_settings(&mut self, area: Rect, cell: Position) {
         match cell.y - area.y {
             TEMPERATURE_LINE => self.click_temperature(cell.x - area.x),
             THINKING_LINE => {
                 self.choose_settings_row(SettingsRow::Thinking);
                 self.run_config.think = !self.run_config.think;
+            }
+            SEARCH_LINE => {
+                self.choose_settings_row(SettingsRow::Search);
+                self.confirm_settings();
             }
             _ => {}
         }
@@ -178,10 +220,10 @@ impl App {
         }
     }
 
-    /// Choose the other row.
-    fn switch_settings_row(&mut self) {
+    /// Move to the row returned by `step`.
+    fn move_settings_row(&mut self, step: fn(SettingsRow) -> SettingsRow) {
         if let Some(row) = self.settings_row() {
-            self.modal = Some(ActiveModal::Settings(row.other()));
+            self.modal = Some(ActiveModal::Settings(step(row)));
         }
     }
 
@@ -190,7 +232,7 @@ impl App {
         match self.settings_row() {
             Some(SettingsRow::Temperature) => self.step_temperature(step),
             Some(SettingsRow::Thinking) => self.run_config.think = !self.run_config.think,
-            None => {}
+            Some(SettingsRow::Search) | None => {}
         }
     }
 
@@ -226,9 +268,10 @@ pub(super) fn render_settings(frame: &mut ratatui::Frame, app: &mut App) {
         Line::default(),
         temperature_line(app, row == SettingsRow::Temperature),
         thinking_line(app.run_config.think, row == SettingsRow::Thinking),
+        search_line(&app.run_config.searxng_url, row == SettingsRow::Search),
         Line::default(),
         Line::styled(
-            "  ↑↓ choose · ←→ change · a model card · Esc close",
+            "  ↑↓ choose · ←→ change · Enter edit/close · Esc close",
             Style::default().fg(Color::DarkGray),
         ),
     ];
@@ -273,6 +316,21 @@ fn thinking_line(think: bool, is_chosen: bool) -> Line<'static> {
     Line::from(vec![
         label("Thinking", is_chosen),
         Span::styled(format!("{on}   {off}"), Style::default().fg(Color::White)),
+    ])
+}
+
+/// The search engine row: current `search_engine_url`, truncated to fit.
+fn search_line(url: &str, is_chosen: bool) -> Line<'static> {
+    let shown = if url.chars().count() > MAX_SEARCH_URL_CHARS {
+        let prefix: String = url.chars().take(MAX_SEARCH_URL_CHARS - 1).collect();
+        format!("{prefix}…")
+    } else {
+        url.to_string()
+    };
+
+    Line::from(vec![
+        label("Search", is_chosen),
+        Span::styled(shown, Style::default().fg(Color::White)),
     ])
 }
 
@@ -472,9 +530,9 @@ mod tests {
     }
 
     /// An app with the settings dialog open and drawn on an 80 by 24
-    /// screen, where the dialog spans columns 10 to 69 and rows 8 to 15:
-    /// the temperature row is screen row 10, the thinking row 11, and the
-    /// slider track starts at column 27.
+    /// screen, where the dialog spans columns 10 to 69 and rows 7 to 15:
+    /// the temperature row is screen row 9, the thinking row 10, the search
+    /// row 11, and the slider track starts at column 27.
     fn app_with_drawn_dialog() -> anyhow::Result<App> {
         let mut app = app_with_model("gemma-4-26b");
         let mut terminal = Terminal::new(TestBackend::new(80, 24))?;
@@ -490,13 +548,13 @@ mod tests {
         let mut app = app_with_drawn_dialog()?;
         let was_thinking = app.run_config.think;
 
-        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 40, 11);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 40, 10);
 
         assert_eq!(app.settings_row(), Some(SettingsRow::Thinking));
         assert_eq!(app.run_config.think, !was_thinking);
 
-        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 40, 11);
-        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 12, 11);
+        mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 40, 10);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 12, 10);
 
         assert_eq!(
             app.run_config.think, was_thinking,
@@ -507,6 +565,11 @@ mod tests {
             "the temperature is untouched"
         );
 
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 20, 11);
+
+        assert_eq!(app.settings_row(), None);
+        assert_eq!(app.provider_form, Some(ProviderForm::SearchEngine));
+
         Ok(())
     }
 
@@ -515,7 +578,7 @@ mod tests {
         let mut app = app_with_drawn_dialog()?;
         app.modal = Some(ActiveModal::Settings(SettingsRow::Thinking));
 
-        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 14, 10);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 14, 9);
 
         assert_eq!(app.settings_row(), Some(SettingsRow::Temperature));
         assert_eq!(
@@ -523,16 +586,16 @@ mod tests {
             "a click on the label only chooses the row"
         );
 
-        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 27, 10);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 27, 9);
         assert_eq!(app.run_config.temperature, Some(0.0));
 
-        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 30, 10);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 30, 9);
         assert_eq!(app.run_config.temperature, Some(0.3));
 
-        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 47, 10);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 47, 9);
         assert_eq!(app.run_config.temperature, Some(2.0));
 
-        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 50, 10);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 50, 9);
         assert_eq!(
             app.run_config.temperature,
             Some(2.0),
@@ -557,7 +620,7 @@ mod tests {
         mouse(&mut app, MouseEventKind::ScrollUp, 40, 14);
         assert_eq!(app.settings_row(), Some(SettingsRow::Temperature));
 
-        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 40, 8);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 40, 7);
         mouse(&mut app, MouseEventKind::Moved, 40, 11);
         mouse(&mut app, MouseEventKind::ScrollDown, 5, 5);
         mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 5, 11);
@@ -569,6 +632,28 @@ mod tests {
         assert!(app.press.is_none(), "and no click starts in it");
 
         Ok(())
+    }
+
+    #[test]
+    fn search_row_wraps_and_truncates_long_urls() {
+        let mut app = app_with_model("gemma-4-26b");
+        app.open_settings();
+
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.settings_row(), Some(SettingsRow::Search));
+
+        press(&mut app, KeyCode::Right);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.settings_row(), Some(SettingsRow::Temperature));
+
+        let short = search_line("http://localhost:8888", true);
+        let long = search_line(
+            "https://very-long-search-host.example.com/api/v1/search",
+            false,
+        );
+
+        assert!(short.to_string().contains("http://localhost:8888"));
+        assert!(long.to_string().contains('…'));
     }
 
     /// The text of every cell on `terminal`, row after row.
