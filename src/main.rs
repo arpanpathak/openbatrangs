@@ -67,6 +67,10 @@ fn connect(mut cli: Cli, mut config: ConfigFile) -> Result<(Cli, OllamaClient)> 
     // names a SearXNG instance, as before the config file existed.
     let file_search_url = config.search_engine_url.take().filter(|_url| !cli.thor);
     cli.searxng_url = cli.searxng_url.or(file_search_url);
+
+    let effective_search_url = cli::searxng_url(&cli);
+    cli.config_search_key = provider_search_key(&config, &effective_search_url);
+
     let chosen = cli::chosen_provider(&cli, config)?;
     cli.provider = None;
 
@@ -86,6 +90,18 @@ fn connect(mut cli: Cli, mut config: ConfigFile) -> Result<(Cli, OllamaClient)> 
     let client = provider.client(key, !cli.is_thinking_disabled)?;
 
     Ok((cli, client))
+}
+
+/// Match the active search engine URL against configured providers in
+/// `config.toml` and return that provider's `api_key`, if any.
+fn provider_search_key(config: &ConfigFile, search_url: &str) -> Option<String> {
+    let target = search_url.trim_end_matches('/');
+
+    config.providers.values().find_map(|provider| {
+        (provider.url.trim_end_matches('/') == target)
+            .then(|| provider.api_key.clone())
+            .flatten()
+    })
 }
 
 /// Run the subcommand named on the command line, or the agent when none is named.
@@ -394,6 +410,20 @@ mod tests {
         assert_eq!(cli.searxng_url, None);
         assert_eq!(run_config.searxng_url, constants::cli::THOR_OPENAI_URL);
         assert_eq!(run_config.search_key.as_deref(), Some("secret"));
+        Ok(())
+    }
+
+    #[test]
+    fn thor_provider_in_config_supplies_search_fallback_and_key() -> Result<()> {
+        let cfg = config(&format!(
+            "[thor]\nurl = \"{}\"\napi_key = \"thor-cfg-secret\"\n",
+            constants::cli::THOR_OPENAI_URL
+        ))?;
+        let (cli, _client) = connect(Cli::parse_from(["openbatrangs"]), cfg)?;
+        let run_config = cli::agent_run_config(&cli);
+
+        assert_eq!(run_config.searxng_url, constants::cli::THOR_OPENAI_URL);
+        assert_eq!(run_config.search_key.as_deref(), Some("thor-cfg-secret"));
         Ok(())
     }
 

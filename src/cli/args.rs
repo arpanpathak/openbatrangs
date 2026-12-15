@@ -97,9 +97,15 @@ pub(crate) struct Cli {
     pub(crate) max_ctx: Option<u64>,
 
     /// Base URL of the SearXNG instance the web tools search; falls back to
-    /// OPENBATRANGS_SEARXNG_URL, then to a localhost instance.
+    /// `OPENBATRANGS_SEARXNG_URL`, then `search_engine_url` in `config.toml`,
+    /// then the Thor Tailscale default.
     #[arg(long = "searxng-url", global = true, env = "OPENBATRANGS_SEARXNG_URL")]
     pub(crate) searxng_url: Option<String>,
+
+    /// Bearer key matched from a configured provider whose URL equals the
+    /// active search engine URL.
+    #[arg(skip)]
+    pub(crate) config_search_key: Option<String>,
 
     /// Write the run's model, tool definitions, full conversation, outcome
     /// and step count to PATH as JSON (one-shot runs only).

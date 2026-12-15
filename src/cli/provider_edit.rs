@@ -104,6 +104,31 @@ pub(crate) fn save_settings(
     })
 }
 
+/// Save `search_engine_url` at the top level of the config file at `path`.
+pub(crate) fn set_search_engine_url(path: &Path, url: &str) -> Result<()> {
+    let trimmed = url.trim().trim_end_matches('/');
+
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        bail!("search engine URL `{url}` must start with `http://` or `https://`");
+    }
+
+    edit_config(path, |document| {
+        document.insert(SEARCH_ENGINE_URL_KEY, value(trimmed));
+
+        Ok(())
+    })
+}
+
+/// Remove `search_engine_url` from the config file at `path` so searches fall
+/// back to the built-in Thor Tailscale default.
+pub(crate) fn clear_search_engine_url(path: &Path) -> Result<()> {
+    edit_config(path, |document| {
+        document.remove(SEARCH_ENGINE_URL_KEY);
+
+        Ok(())
+    })
+}
+
 /// Parse the file at `path` (empty when missing), apply `edit`, and write
 /// the document back, readable by its owner only.
 fn edit_config(path: &Path, edit: impl FnOnce(&mut DocumentMut) -> Result<()>) -> Result<()> {
@@ -302,6 +327,31 @@ mod tests {
         let outcome = message(add_provider(&path, "deepseek", None, None));
 
         assert!(outcome.contains(&format!("cannot create {}", blocker.display())));
+        Ok(())
+    }
+
+    #[test]
+    fn search_engine_url_can_be_set_validated_and_cleared() -> Result<()> {
+        let path = config_file_with(COMMENTED)?;
+
+        set_search_engine_url(&path, "https://search.example.com/v1/")?;
+        let loaded = ConfigFile::load(&path)?;
+
+        assert_eq!(
+            loaded.search_engine_url.as_deref(),
+            Some("https://search.example.com/v1")
+        );
+        assert!(loaded.providers.contains_key("home-gpu"));
+
+        let bad = message(set_search_engine_url(&path, "ftp://search.example.com"));
+
+        assert!(bad.contains("must start with `http://` or `https://`"));
+
+        clear_search_engine_url(&path)?;
+        let cleared = ConfigFile::load(&path)?;
+
+        assert_eq!(cleared.search_engine_url, None);
+        assert!(std::fs::read_to_string(&path)?.contains("# the desk machine"));
         Ok(())
     }
 }
