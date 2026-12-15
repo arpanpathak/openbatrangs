@@ -14,6 +14,7 @@
 //! - `transcript`: the transcript blocks, kept in a bounded window and drawn by viewport.
 //! - `block`: one transcript block: a user message, a step, an answer, a question, a notice.
 //! - `markdown`: Markdown to styled terminal rows.
+//! - `math`: LaTeX formulas to Unicode text.
 //! - `session`: the session file that holds blocks outside the window.
 //! - `commands`: slash-command handlers.
 //! - `provider`: choosing and adding providers.
@@ -28,6 +29,7 @@ mod choice;
 mod commands;
 mod input;
 mod markdown;
+mod math;
 mod provider;
 mod scroll;
 mod selection;
