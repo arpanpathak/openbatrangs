@@ -695,6 +695,14 @@ mod tests {
         assert_eq!(app.run_config.searxng_url, DEFAULT_SEARXNG_URL);
         assert_eq!(app.run_config.search_key.as_deref(), Some("thor-secret"));
         assert_eq!(ConfigFile::load(&app.config_path)?.search_engine_url, None);
+
+        app.open_provider_picker();
+        press(&mut app, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]).await?;
+        type_text(&mut app, "not-a-url").await?;
+        press(&mut app, &[KeyCode::Enter]).await?;
+
+        assert_eq!(app.run_config.searxng_url, DEFAULT_SEARXNG_URL);
+        assert!(app.transcript.text().contains("must start with"));
         Ok(())
     }
 }

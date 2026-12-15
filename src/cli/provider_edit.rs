@@ -326,4 +326,26 @@ mod tests {
         assert!(outcome.contains(&format!("cannot create {}", blocker.display())));
         Ok(())
     }
+
+    #[test]
+    fn search_engine_url_can_be_set_validated_and_cleared() -> Result<()> {
+        let path = config_file_with(COMMENTED)?;
+
+        set_search_engine_url(&path, "https://search.example.com/v1/")?;
+        let loaded = ConfigFile::load(&path)?;
+        assert_eq!(
+            loaded.search_engine_url.as_deref(),
+            Some("https://search.example.com/v1")
+        );
+        assert!(loaded.providers.contains_key("home-gpu"));
+
+        let bad = message(set_search_engine_url(&path, "ftp://search.example.com"));
+        assert!(bad.contains("must start with `http://` or `https://`"));
+
+        clear_search_engine_url(&path)?;
+        let cleared = ConfigFile::load(&path)?;
+        assert_eq!(cleared.search_engine_url, None);
+        assert!(std::fs::read_to_string(&path)?.contains("# the desk machine"));
+        Ok(())
+    }
 }
