@@ -12,11 +12,8 @@
 //! file, and the provider is used at once.
 
 use super::app::{App, PickerPurpose, ProviderChoice};
-use crate::cli::{
-    Cli, ConfigFile, add_provider, clear_search_engine_url, names_server, save_settings,
-    set_search_engine_url,
-};
-use crate::constants::cli::{BUILT_IN_PROVIDERS, DEFAULT_OLLAMA_URL, DEFAULT_SEARXNG_URL};
+use crate::cli::{Cli, ConfigFile, add_provider, names_server, save_settings};
+use crate::constants::cli::{BUILT_IN_PROVIDERS, DEFAULT_OLLAMA_URL};
 use crate::ollama::OllamaClient;
 use std::borrow::Cow;
 
@@ -37,8 +34,6 @@ pub(super) enum ProviderForm {
         /// Server address; `None` for a built-in provider.
         url: Option<String>,
     },
-    /// The `search_engine_url` saved in `config.toml`.
-    SearchEngine,
 }
 
 impl App {
@@ -127,7 +122,7 @@ impl App {
     }
 
     /// Show the question of `step`; the next input line answers it.
-    pub(super) fn ask_provider_form(&mut self, step: ProviderForm) {
+    fn ask_provider_form(&mut self, step: ProviderForm) {
         let question = match &step {
             ProviderForm::Name => "Name for the server, then Enter (Ctrl+C cancels):".to_string(),
             ProviderForm::Url { name } => {
@@ -135,9 +130,6 @@ impl App {
             }
             ProviderForm::Key { name, .. } => {
                 format!("API key for {name}, shown as dots (Enter for none):")
-            }
-            ProviderForm::SearchEngine => {
-                format!("Search engine URL (Enter for default {DEFAULT_SEARXNG_URL}):")
             }
         };
 
@@ -158,38 +150,7 @@ impl App {
                 let outcome = self.add_and_switch(&name, url.as_deref(), &answer).await;
                 self.report(outcome);
             }
-            ProviderForm::SearchEngine => {
-                let outcome = self.update_search_engine_url(&answer);
-                self.report(outcome);
-            }
         }
-    }
-
-    /// Save `search_engine_url` to `config.toml` (or clear it when `answer` is
-    /// empty to fall back to `DEFAULT_SEARXNG_URL`) and update the live session.
-    fn update_search_engine_url(&mut self, answer: &str) -> anyhow::Result<()> {
-        let trimmed = answer.trim().trim_end_matches('/');
-
-        let effective = if trimmed.is_empty() {
-            clear_search_engine_url(&self.config_path)?;
-            DEFAULT_SEARXNG_URL.to_string()
-        } else {
-            set_search_engine_url(&self.config_path, trimmed)?;
-            trimmed.to_string()
-        };
-
-        let config = ConfigFile::load(&self.config_path)?;
-
-        self.run_config.searxng_url = effective.clone();
-        self.run_config.search_key = config.providers.values().find_map(|provider| {
-            (provider.url.trim_end_matches('/') == effective)
-                .then(|| provider.api_key.clone())
-                .flatten()
-        });
-
-        self.notice(format!("✅ Search engine: {effective}"));
-
-        Ok(())
     }
 
     /// Write the provider `name` into the config file, then use it. An empty
@@ -666,43 +627,5 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("/provider [name]"))
         );
-    }
-
-    #[tokio::test]
-    async fn search_engine_setting_configures_and_resets_url() -> anyhow::Result<()> {
-        let mut app = app_with_config(&format!(
-            "[thor]\nurl = \"{DEFAULT_SEARXNG_URL}\"\napi_key = \"thor-secret\"\n"
-        ))?;
-
-        app.open_settings();
-        press(&mut app, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]).await?;
-        type_text(&mut app, "http://10.0.0.5:8888/").await?;
-        press(&mut app, &[KeyCode::Enter]).await?;
-
-        assert_eq!(app.run_config.searxng_url, "http://10.0.0.5:8888");
-        assert_eq!(app.run_config.search_key, None);
-        assert_eq!(
-            ConfigFile::load(&app.config_path)?
-                .search_engine_url
-                .as_deref(),
-            Some("http://10.0.0.5:8888")
-        );
-
-        app.open_settings();
-        press(&mut app, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]).await?;
-        press(&mut app, &[KeyCode::Enter]).await?;
-
-        assert_eq!(app.run_config.searxng_url, DEFAULT_SEARXNG_URL);
-        assert_eq!(app.run_config.search_key.as_deref(), Some("thor-secret"));
-        assert_eq!(ConfigFile::load(&app.config_path)?.search_engine_url, None);
-
-        app.open_settings();
-        press(&mut app, &[KeyCode::Down, KeyCode::Down, KeyCode::Enter]).await?;
-        type_text(&mut app, "not-a-url").await?;
-        press(&mut app, &[KeyCode::Enter]).await?;
-
-        assert_eq!(app.run_config.searxng_url, DEFAULT_SEARXNG_URL);
-        assert!(app.transcript.text().contains("must start with"));
-        Ok(())
     }
 }
