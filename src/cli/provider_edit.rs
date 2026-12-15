@@ -107,12 +107,14 @@ pub(crate) fn save_settings(
 /// Save `search_engine_url` at the top level of the config file at `path`.
 pub(crate) fn set_search_engine_url(path: &Path, url: &str) -> Result<()> {
     let trimmed = url.trim().trim_end_matches('/');
+
     if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
         bail!("search engine URL `{url}` must start with `http://` or `https://`");
     }
 
     edit_config(path, |document| {
         document.insert(SEARCH_ENGINE_URL_KEY, value(trimmed));
+
         Ok(())
     })
 }
@@ -122,6 +124,7 @@ pub(crate) fn set_search_engine_url(path: &Path, url: &str) -> Result<()> {
 pub(crate) fn clear_search_engine_url(path: &Path) -> Result<()> {
     edit_config(path, |document| {
         document.remove(SEARCH_ENGINE_URL_KEY);
+
         Ok(())
     })
 }
@@ -333,6 +336,7 @@ mod tests {
 
         set_search_engine_url(&path, "https://search.example.com/v1/")?;
         let loaded = ConfigFile::load(&path)?;
+
         assert_eq!(
             loaded.search_engine_url.as_deref(),
             Some("https://search.example.com/v1")
@@ -340,10 +344,12 @@ mod tests {
         assert!(loaded.providers.contains_key("home-gpu"));
 
         let bad = message(set_search_engine_url(&path, "ftp://search.example.com"));
+
         assert!(bad.contains("must start with `http://` or `https://`"));
 
         clear_search_engine_url(&path)?;
         let cleared = ConfigFile::load(&path)?;
+
         assert_eq!(cleared.search_engine_url, None);
         assert!(std::fs::read_to_string(&path)?.contains("# the desk machine"));
         Ok(())

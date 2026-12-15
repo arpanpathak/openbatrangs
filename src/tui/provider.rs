@@ -173,6 +173,7 @@ impl App {
     /// empty to fall back to `DEFAULT_SEARXNG_URL`) and update the live session.
     fn update_search_engine_url(&mut self, answer: &str) -> anyhow::Result<()> {
         let trimmed = answer.trim().trim_end_matches('/');
+
         let effective = if trimmed.is_empty() {
             clear_search_engine_url(&self.config_path)?;
             DEFAULT_SEARXNG_URL.to_string()
@@ -180,14 +181,18 @@ impl App {
             set_search_engine_url(&self.config_path, trimmed)?;
             trimmed.to_string()
         };
+
         let config = ConfigFile::load(&self.config_path)?;
+
         self.run_config.searxng_url = effective.clone();
         self.run_config.search_key = config.providers.values().find_map(|provider| {
             (provider.url.trim_end_matches('/') == effective)
                 .then(|| provider.api_key.clone())
                 .flatten()
         });
+
         self.notice(format!("✅ Search engine: {effective}"));
+
         Ok(())
     }
 

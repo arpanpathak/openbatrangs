@@ -130,6 +130,7 @@ fn searches_through_thor(cli: &Cli) -> bool {
 /// key file cannot be read.
 fn thor_key(cli: &Cli, home: Option<PathBuf>) -> Option<String> {
     let key_file = thor_key_file(cli, home)?;
+
     read_trimmed_key(&key_file)
 }
 
@@ -251,11 +252,13 @@ mod tests {
     fn search_sends_matching_provider_key_or_key_file() -> anyhow::Result<()> {
         let mut from_config = Cli::parse_from(["openbatrangs"]);
         from_config.config_search_key = Some("config-secret".to_string());
+
         assert_eq!(search_key(&from_config), Some("config-secret".to_string()));
 
         let directory = crate::test_support::unique_temp_dir("openbatrangs-search-key");
         let key_file = directory.join("api-key");
         std::fs::write(&key_file, "  secret\n")?;
+
         let key_arg = key_file.display().to_string();
         let mut flagged = Cli::parse_from(["openbatrangs", "--thor", "--api-key-file", &key_arg]);
         flagged.config_search_key = Some("config-secret".to_string());
