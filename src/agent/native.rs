@@ -34,10 +34,10 @@ use super::{
     earlier_turns_section, effective_context, ensure_workspace_exists,
 };
 use crate::constants::agent::{
-    BROKEN_CALL_NOTE, CALLS_SYSTEM_PROMPT, CHARS_PER_TOKEN, CONTEXT_RESERVE_TOKENS, CUT_REPLY_NOTE,
-    EMPTY_TURN_NUDGE, MAX_OUTPUT_TOKENS, MIN_OUTPUT_TOKENS, MIN_TOOL_RESULT_CHARS,
-    NATIVE_SYSTEM_PROMPT, PROMISE_NOTE, PROMISE_PHRASES, RUNAWAY_NOTE, TOOL_CHOICE_AUTO,
-    TOOL_CHOICE_REQUIRED,
+    BROKEN_CALL_NOTE, CALLS_BROKEN_CALL_NOTE, CALLS_SYSTEM_PROMPT, CHARS_PER_TOKEN,
+    CONTEXT_RESERVE_TOKENS, CUT_REPLY_NOTE, EMPTY_TURN_NUDGE, MAX_OUTPUT_TOKENS, MIN_OUTPUT_TOKENS,
+    MIN_TOOL_RESULT_CHARS, NATIVE_SYSTEM_PROMPT, PROMISE_NOTE, PROMISE_PHRASES, RUNAWAY_NOTE,
+    TOOL_CHOICE_AUTO, TOOL_CHOICE_REQUIRED,
 };
 use crate::ollama::{Delta, OllamaClient, ToolCallDelta};
 use crate::sampling::Sampling;
@@ -828,7 +828,12 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         }
 
         self.empty_retries += 1;
-        self.record(Message::User(BROKEN_CALL_NOTE.to_string()));
+        let note = if self.calls_grammar {
+            CALLS_BROKEN_CALL_NOTE
+        } else {
+            BROKEN_CALL_NOTE
+        };
+        self.record(Message::User(note.to_string()));
         self.reporter.notice(
             "\n⚠️  The model wrote a tool call as text that cannot be read; asking again."
                 .to_string(),
@@ -1269,11 +1274,22 @@ fn reports_a_passing_command(message: &Message) -> bool {
 /// Files the prior conversation already wrote, so a resumed run's finish gate
 /// does not complain that nothing changed.
 fn previously_changed_files(messages: &[Message]) -> Vec<String> {
+    let failed_ids: std::collections::HashSet<&str> = messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Tool { id, content } if content.starts_with("Tool error:") => {
+                Some(id.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+
     let mut files: Vec<String> = Vec::new();
     let written_paths = messages
         .iter()
         .filter_map(Message::calls)
         .flatten()
+        .filter(|call| !failed_ids.contains(call.id.as_str()))
         .filter_map(written_path);
 
     for path in written_paths {
