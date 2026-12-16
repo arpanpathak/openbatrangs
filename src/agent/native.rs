@@ -385,15 +385,35 @@ struct TurnPrinter {
     show_thinking: bool,
     /// Whether reasoning text is being printed right now.
     is_thinking: bool,
+    /// Whether `<calls>...</calls>` blocks should be hidden from visible prose
+    /// and reported as tool-call drafting progress instead.
+    calls_grammar: bool,
+    /// Whether streaming has entered a `<calls>` block.
+    in_calls_block: bool,
+    /// Trailing characters that may be the start of a `<calls>` tag split
+    /// across stream chunks.
+    pending_tag: String,
+    /// Bytes received inside the active `<calls>` block.
+    calls_bytes: usize,
+    /// Tool name parsed from the start of the active `<calls>` block, if seen.
+    calls_name: String,
+    /// Raw buffer after `<calls>` until the first tool name is extracted.
+    calls_head: String,
 }
 
 impl TurnPrinter {
     /// A printer that has received nothing yet.
-    fn new(show_thinking: bool) -> Self {
+    fn new(show_thinking: bool, calls_grammar: bool) -> Self {
         Self {
             turn: Turn::default(),
             show_thinking,
             is_thinking: false,
+            calls_grammar,
+            in_calls_block: false,
+            pending_tag: String::new(),
+            calls_bytes: 0,
+            calls_name: String::new(),
+            calls_head: String::new(),
         }
     }
 
@@ -439,15 +459,75 @@ impl TurnPrinter {
         self.is_thinking = false;
     }
 
-    /// Add reply text to the turn and print it.
+    /// Add reply text to the turn and print it, hiding raw `<calls>` blocks
+    /// when the model uses the LL(1) calls grammar natively.
     fn content<R: Reporter>(&mut self, text: &str, reporter: &mut R) {
         self.end_thinking(reporter);
         self.turn.content.push_str(text);
         self.turn.is_runaway = ends_in_a_loop(&self.turn.content);
-        reporter.report(AgentEvent::Text {
-            kind: TextKind::Answer,
-            text: text.to_string(),
-        });
+
+        if !self.calls_grammar {
+            reporter.report(AgentEvent::Text {
+                kind: TextKind::Answer,
+                text: text.to_string(),
+            });
+            return;
+        }
+
+        if self.in_calls_block {
+            self.report_calls_progress(text, reporter);
+            return;
+        }
+
+        self.pending_tag.push_str(text);
+        if let Some(open) = self.pending_tag.find("<calls>") {
+            let before = self.pending_tag[..open].to_string();
+            let calls_part = self.pending_tag[open..].to_string();
+            self.pending_tag.clear();
+            self.in_calls_block = true;
+
+            if !before.trim().is_empty() {
+                reporter.report(AgentEvent::Text {
+                    kind: TextKind::Answer,
+                    text: before,
+                });
+            }
+            self.report_calls_progress(&calls_part, reporter);
+            return;
+        }
+
+        let keep = trailing_calls_prefix(&self.pending_tag);
+        let emit_len = self.pending_tag.len() - keep;
+        if emit_len > 0 {
+            let visible: String = self.pending_tag.drain(..emit_len).collect();
+            reporter.report(AgentEvent::Text {
+                kind: TextKind::Answer,
+                text: visible,
+            });
+        }
+    }
+
+    /// Report live drafting progress while an LL(1) `<calls>` block streams,
+    /// using the real tool name (e.g. `write_file`, `finish`) once parsed.
+    fn report_calls_progress<R: Reporter>(&mut self, chunk: &str, reporter: &mut R) {
+        let delta_chars = chunk.chars().count();
+        self.calls_bytes += chunk.len();
+
+        if self.calls_name.is_empty() {
+            self.calls_head.push_str(chunk);
+            if let Some(name) = extract_calls_tool_name(&self.calls_head) {
+                self.calls_name = name.to_string();
+                self.calls_head.clear();
+            }
+        }
+
+        if delta_chars > 0 {
+            reporter.report(AgentEvent::ToolCallProgress {
+                name: self.calls_name.clone(),
+                bytes: self.calls_bytes,
+                delta_chars,
+            });
+        }
     }
 
     /// Add tool-call chunks to the turn, checking for runaway repetition in
@@ -477,10 +557,39 @@ impl TurnPrinter {
 
     /// Close any open reasoning line and return the turn.
     fn finish<R: Reporter>(mut self, reporter: &mut R) -> Turn {
+        if !self.in_calls_block && !self.pending_tag.is_empty() {
+            let rest = std::mem::take(&mut self.pending_tag);
+            reporter.report(AgentEvent::Text {
+                kind: TextKind::Answer,
+                text: rest,
+            });
+        }
         self.end_thinking(reporter);
 
         self.turn
     }
+}
+
+/// Extract the first tool identifier from the opening of a `<calls>` block
+/// once its terminating `(` or whitespace has arrived.
+fn extract_calls_tool_name(head: &str) -> Option<&str> {
+    let body = head.strip_prefix("<calls>").unwrap_or(head).trim_start();
+    let end = body.find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')?;
+    let ident = &body[..end];
+
+    (!ident.is_empty()).then_some(ident)
+}
+
+/// Byte length of the longest suffix of `text` that is a non-empty strict
+/// prefix of `"<calls>"`.
+fn trailing_calls_prefix(text: &str) -> usize {
+    const OPEN: &str = "<calls>";
+    let max_len = text.len().min(OPEN.len() - 1);
+
+    (1..=max_len)
+        .rev()
+        .find(|&len| text.ends_with(&OPEN[..len]))
+        .unwrap_or(0)
 }
 
 /// One run of the native loop, holding the conversation and its limits.
@@ -600,7 +709,14 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         }
         Sampling::for_model(self.model, self.config.temperature).write_to(&mut body);
 
-        let reply = stream_turn(self.client, body, self.reporter, self.config.show_thinking).await;
+        let reply = stream_turn(
+            self.client,
+            body,
+            self.reporter,
+            self.config.show_thinking,
+            self.calls_grammar,
+        )
+        .await;
         let turn = match reply {
             Err(error)
                 if self.tool_choice == TOOL_CHOICE_REQUIRED && rejects_tool_choice(&error) =>
@@ -1487,10 +1603,11 @@ async fn stream_turn<R: Reporter>(
     body: Value,
     reporter: &mut R,
     show_thinking: bool,
+    calls_grammar: bool,
 ) -> Result<Turn> {
     let stream = client.chat_stream_body(body).await?;
 
-    collect_turn(stream, reporter, show_thinking).await
+    collect_turn(stream, reporter, show_thinking, calls_grammar).await
 }
 
 /// Collect every delta of `stream` into a turn, printing text as it
@@ -1499,8 +1616,9 @@ async fn collect_turn<R: Reporter>(
     stream: impl Stream<Item = Result<Delta>>,
     reporter: &mut R,
     show_thinking: bool,
+    calls_grammar: bool,
 ) -> Result<Turn> {
-    let mut printer = TurnPrinter::new(show_thinking);
+    let mut printer = TurnPrinter::new(show_thinking, calls_grammar);
     let mut stream = std::pin::pin!(stream);
 
     while let Some(delta) = stream.try_next().await? {
@@ -2715,7 +2833,7 @@ mod tests {
 
         let mut shown = RecordingReporter::default();
         shown.report(native_step());
-        let turn = collect_turn(deltas(), &mut shown, true).await?;
+        let turn = collect_turn(deltas(), &mut shown, true, false).await?;
         assert!(
             shown
                 .output
@@ -2726,7 +2844,7 @@ mod tests {
 
         let mut hidden = RecordingReporter::default();
         hidden.report(native_step());
-        let turn = collect_turn(deltas(), &mut hidden, false).await?;
+        let turn = collect_turn(deltas(), &mut hidden, false, false).await?;
         assert!(hidden.output.ends_with(" m\nHi"));
         assert_eq!(turn.reasoning, "plan moreagainlast");
 
@@ -2742,7 +2860,7 @@ mod tests {
         ]);
         let mut reporter = RecordingReporter::default();
 
-        let turn = collect_turn(deltas, &mut reporter, true).await?;
+        let turn = collect_turn(deltas, &mut reporter, true, false).await?;
 
         assert_eq!(reporter.output, "");
         assert_eq!(turn.reasoning, "\n\n");
@@ -3614,7 +3732,7 @@ mod tests {
             }
         }
 
-        let mut printer = TurnPrinter::new(true);
+        let mut printer = TurnPrinter::new(true, false);
         let mut log = EventLog(Vec::new());
         printer.take(
             Delta::ToolCalls(vec![ToolCallDelta {
@@ -3708,6 +3826,8 @@ mod tests {
         .await?;
 
         assert!(reporter.output.contains("Found hello.rs"));
+        assert!(!reporter.output.contains("<calls>"));
+        assert!(!reporter.output.contains("list_files();"));
         assert!(
             !reporter
                 .output
@@ -3737,5 +3857,30 @@ mod tests {
 
         std::fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    #[test]
+    fn calls_grammar_printer_hides_split_calls_tag_and_flushes_literal_angle_bracket() {
+        let mut reporter = RecordingReporter::default();
+        let mut printer = TurnPrinter::new(true, true);
+
+        printer.take(Delta::Content("<cal".to_string()), &mut reporter);
+        printer.take(
+            Delta::Content("ls>\nlist_files();\n</calls>".to_string()),
+            &mut reporter,
+        );
+        let turn = printer.finish(&mut reporter);
+
+        assert_eq!(turn.content, "<calls>\nlist_files();\n</calls>");
+        assert!(reporter.output.is_empty());
+
+        let mut plain_reporter = RecordingReporter::default();
+        let mut plain_printer = TurnPrinter::new(true, true);
+
+        plain_printer.take(Delta::Content("x <cal".to_string()), &mut plain_reporter);
+        let plain_turn = plain_printer.finish(&mut plain_reporter);
+
+        assert_eq!(plain_turn.content, "x <cal");
+        assert!(plain_reporter.output.ends_with("x <cal"));
     }
 }
