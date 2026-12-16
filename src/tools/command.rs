@@ -217,8 +217,15 @@ fn command_report(output: &Output) -> String {
     let marker_limit = format!("\n... (truncated, {chars} chars omitted)\n").len();
     let keep = content_limit - marker_limit;
     let tail = keep / 2;
-    let head_end = report.char_indices().nth(keep - tail).unwrap().0;
-    let tail_start = report.char_indices().nth_back(tail - 1).unwrap().0;
+    let head_end = report
+        .char_indices()
+        .nth(keep - tail)
+        .map_or(report.len(), |(idx, _)| idx);
+    let tail_start = report
+        .char_indices()
+        .nth_back(tail - 1)
+        .map_or(0, |(idx, _)| idx);
+
     format!(
         "{}\n... (truncated, {} chars omitted)\n{}{footer}",
         &report[..head_end],
