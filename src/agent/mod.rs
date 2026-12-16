@@ -29,6 +29,7 @@
 //! - Ollama `/api/chat`: <https://github.com/ollama/ollama/blob/main/docs/api.md#generate-a-chat-completion>
 //! - JSON Schema for strict tool-call responses: <https://json-schema.org/>
 
+mod calls_grammar;
 mod confirm;
 mod context;
 mod environment;
