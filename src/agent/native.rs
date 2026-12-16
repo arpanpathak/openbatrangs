@@ -18,6 +18,7 @@
 //! - llama.cpp server, router mode: <https://github.com/ggml-org/llama.cpp/tree/master/tools/server>
 
 use super::Question;
+use super::calls_grammar::{has_calls_marker, parse_calls_blocks};
 use super::context::{context_use, max_prompt_chars, truncate_chars};
 use super::environment::{environment_facts, project_has_build_manifest};
 use super::execute::{absolute_paths, run_tool_call};
@@ -953,7 +954,9 @@ fn announces_work(text: &str) -> bool {
 /// The state for a reply without tool calls: blank text is an empty turn,
 /// text with a tool-call marker is a broken call, and other text the answer.
 fn state_for_text(text: String) -> State {
-    match (text.trim().is_empty(), has_raw_call_marker(&text)) {
+    let has_marker = has_raw_call_marker(&text) || has_calls_marker(&text);
+
+    match (text.trim().is_empty(), has_marker) {
         (true, _) => State::EmptyTurn,
         (false, true) => State::BrokenCall,
         (false, false) => State::Answer(text),
@@ -1308,7 +1311,16 @@ fn parse_text_tool_calls(content: &str) -> Vec<Invocation> {
         return vec![invocation];
     }
 
-    gemma_invocations(content)
+    let gemma: Vec<Invocation> = gemma_invocations(content)
+        .into_iter()
+        .filter(|invocation| parse_call(invocation).is_ok())
+        .collect();
+
+    if !gemma.is_empty() {
+        return gemma;
+    }
+
+    calls_grammar_invocations(content)
         .into_iter()
         .filter(|invocation| parse_call(invocation).is_ok())
         .collect()
@@ -1328,6 +1340,19 @@ fn gemma_invocations(content: &str) -> Vec<Invocation> {
         .map(|(name, arguments)| Invocation {
             id: String::new(),
             name: name.to_string(),
+            arguments: Value::Object(arguments).to_string(),
+        })
+        .collect()
+}
+
+/// Every complete LL(1) `<calls> name(param="value"); </calls>` tool call in
+/// `content`.
+fn calls_grammar_invocations(content: &str) -> Vec<Invocation> {
+    parse_calls_blocks(content)
+        .into_iter()
+        .map(|(tool_name, arguments)| Invocation {
+            id: String::new(),
+            name: tool_name.as_str().to_string(),
             arguments: Value::Object(arguments).to_string(),
         })
         .collect()
@@ -1957,6 +1982,51 @@ mod tests {
         let (requests, output) = requests_of_run(&config, "m", "write a.py", replies).await?;
 
         assert_eq!(requests.len(), 2, "the broken call is not the answer");
+        assert!(requests[1].contains("it could not be read, so nothing ran"));
+        assert!(output.contains("cannot be read; asking again"));
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_complete_calls_block_in_the_text_is_run() -> Result<()> {
+        let root = crate::test_support::unique_temp_dir("openbatrangs-ll1-calls");
+        let config = test_config(&root, 5);
+        let call =
+            "<calls>\nwrite_file(path=\"a.py\", content=\"\"\"\nprint(1)\n\"\"\");\n</calls>";
+        let replies = vec![
+            Reply::openai_stream(&[text_delta(call)]),
+            Reply::openai_stream(&[text_delta("Done.")]),
+        ];
+
+        let (requests, output) = requests_of_run(&config, "m", "write a.py", replies).await?;
+
+        assert_eq!(std::fs::read_to_string(root.join("a.py"))?, "print(1)\n");
+        assert_eq!(requests.len(), 2);
+        assert!(output.contains("tool call as text; executing it anyway"));
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_calls_block_in_the_text_is_not_the_answer() -> Result<()> {
+        let root = crate::test_support::unique_temp_dir("openbatrangs-broken-ll1-calls");
+        let config = test_config(&root, 5);
+        let broken = "<calls>\nwrite_file(path=\"a.py\", content=\"\"\"print(1)";
+        let replies = vec![
+            Reply::openai_stream(&[text_delta(broken)]),
+            Reply::openai_stream(&[text_delta("Done.")]),
+        ];
+
+        let (requests, output) = requests_of_run(&config, "m", "write a.py", replies).await?;
+
+        assert_eq!(
+            requests.len(),
+            2,
+            "the broken <calls> block is not the answer"
+        );
         assert!(requests[1].contains("it could not be read, so nothing ran"));
         assert!(output.contains("cannot be read; asking again"));
 

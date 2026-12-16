@@ -177,6 +177,23 @@ impl ToolName {
         }
     }
 
+    /// Canonical wire name of this [`ToolName`] variant.
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ListFiles => "list_files",
+            Self::ReadFile => "read_file",
+            Self::GrepFiles => "grep_files",
+            Self::WebSearch => "web_search",
+            Self::WebRead => "web_read",
+            Self::WriteFile => "write_file",
+            Self::AppendFile => "append_file",
+            Self::EditFile => "edit_file",
+            Self::RunCommand => "run_command",
+            Self::Finish => "finish",
+            Self::AskUser => "ask_user",
+        }
+    }
+
     /// Parse `args` into the corresponding [`Tool`] variant.
     fn parse_arguments(self, args: &Value) -> Result<Tool> {
         match self {
