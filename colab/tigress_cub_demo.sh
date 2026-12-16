@@ -86,12 +86,14 @@ detect_gpu_profile() {
         bold "vLLM tier: 40-48 GB FP8 (${MODEL}) + MTP-3 (${CTX} ctx)"
     elif [ "${GPU_MEM_MIB}" -ge 21000 ]; then
         MODEL="${MODEL_OVERRIDE:-arpanpathak/tigress_cub}"
-        CTX="${MAX_MODEL_LEN:-32768}"
-        GPU_UTIL="0.92"
+        DRAFT_MODEL=""
+        CTX="${MAX_MODEL_LEN:-16384}"
+        GPU_UTIL="0.95"
+        EXTRA_FLAGS+=(--language-model-only --max-num-seqs 1 --enforce-eager)
         if [ "${GPU_CC_INT}" -ge 89 ]; then
             EXTRA_FLAGS+=(--kv-cache-dtype fp8)
         fi
-        bold "vLLM tier: 24 GB NVFP4/Marlin (${MODEL}) + MTP-3 (${CTX} ctx)"
+        bold "vLLM tier: 24 GB NVFP4/Marlin text-only (${MODEL}, ${CTX} ctx, no MTP for KV headroom)"
     else
         fail "Detected GPU has only ${GPU_MEM_MIB} MiB VRAM; Tigress Cub 26B-A4B requires at least a 24 GB GPU (L4, A100, H100, or G4)."
     fi

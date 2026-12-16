@@ -42,7 +42,7 @@ curl -fsSL https://raw.githubusercontent.com/arpanpathak/openbatrangs/main/colab
 | H100 80 GB (`sm_90`) | `arpanpathak/tigress_cub-FP8` | Selective FP8 (~28 GiB) | 262,144 | MTP-3 |
 | A100 80 GB (`sm_80`) | `arpanpathak/tigress_cub-BF16` | Full BF16 (~49 GiB) | 131,072 | MTP-3 |
 | A100 40 GB / L40S / A6000 48 GB | `arpanpathak/tigress_cub-FP8` | Selective FP8 (~28 GiB) | 65,536 | MTP-3 |
-| L4 24 GB / RTX 4090 24 GB | `arpanpathak/tigress_cub` | NVFP4 Marlin (17.6 GiB) | 32,768 | MTP-3 |
+| L4 24 GB / RTX 4090 24 GB | `arpanpathak/tigress_cub` | NVFP4 Marlin (text-only, `--enforce-eager`) | 16,384 | Off (KV headroom) |
 
 ## What to Expect
 
