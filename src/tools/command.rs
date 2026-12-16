@@ -16,9 +16,9 @@
 //! - Unix environment variables: <https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/V1_chap08.html>
 
 use super::sandbox::{Sandbox, wrapped_command};
-use super::text::truncate;
 use crate::constants::tools::{
-    COMMAND_OUTPUT_GRACE_MILLISECONDS, EXIT_CODE_PREFIX, MIN_COMMAND_TIMEOUT_SECONDS,
+    COMMAND_OUTPUT_GRACE_MILLISECONDS, EXIT_CODE_PREFIX, MAX_TOOL_OUTPUT,
+    MIN_COMMAND_TIMEOUT_SECONDS,
 };
 use anyhow::{Context, Result, anyhow};
 use std::ffi::OsString;
@@ -91,7 +91,7 @@ pub(crate) async fn run_command(
         stderr: collect_output(running.stderr).await,
     };
 
-    Ok(truncate(command_report(&output)))
+    Ok(command_report(&output))
 }
 
 /// The shell's exit status, or an error when it timed out after
@@ -205,9 +205,26 @@ fn command_report(output: &Output) -> String {
         .code()
         .map(|code| code.to_string())
         .unwrap_or_else(|| "signal".to_string());
-    report.push_str(&format!("\n{EXIT_CODE_PREFIX}{exit_code}]\n"));
+    let footer = format!("\n{EXIT_CODE_PREFIX}{exit_code}]\n");
+    let content_limit = MAX_TOOL_OUTPUT - footer.len();
+    let chars = report.chars().count();
+    if chars <= content_limit {
+        report.push_str(&footer);
+        return report;
+    }
 
-    report
+    // Reserve room for a marker at least as wide as the actual omitted count.
+    let marker_limit = format!("\n... (truncated, {chars} chars omitted)\n").len();
+    let keep = content_limit - marker_limit;
+    let tail = keep / 2;
+    let head_end = report.char_indices().nth(keep - tail).unwrap().0;
+    let tail_start = report.char_indices().nth_back(tail - 1).unwrap().0;
+    format!(
+        "{}\n... (truncated, {} chars omitted)\n{}{footer}",
+        &report[..head_end],
+        chars - keep,
+        &report[tail_start..],
+    )
 }
 
 /// The `[stderr]` section of a command report; empty when the command wrote
@@ -326,6 +343,32 @@ mod tests {
 
         fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    async fn check_long_output_exit_status(code: i32) -> Result<()> {
+        let root = temp_dir();
+        let command =
+            format!("printf 'start'; printf 'é%.0s' {{1..50000}}; printf 'end'; exit {code}");
+        let output = run_command(&root, &command, 5, available_sandbox()).await?;
+        fs::remove_dir_all(root)?;
+
+        let marker = format!("[exit code {code}]");
+        assert_eq!(output.lines().last(), Some(marker.as_str()));
+        assert!(output.starts_with("starté"));
+        assert!(output.ends_with(&format!("éend\n{marker}\n")));
+        assert_eq!(output.matches("... (truncated,").count(), 1);
+        assert!(output.chars().count() <= crate::constants::tools::MAX_TOOL_OUTPUT);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn long_output_keeps_the_success_status() -> Result<()> {
+        check_long_output_exit_status(0).await
+    }
+
+    #[tokio::test]
+    async fn long_output_keeps_the_failure_status() -> Result<()> {
+        check_long_output_exit_status(1).await
     }
 
     #[tokio::test]

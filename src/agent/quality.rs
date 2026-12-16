@@ -71,7 +71,7 @@ const UNVERIFIED_FEEDBACK: &str = "Finish rejected: the changed files are not ve
 
 /// True when a `run_command` tool result reports a zero exit code.
 pub(crate) fn command_succeeded(output: &str) -> bool {
-    output.contains(SUCCESS_EXIT_MARKER)
+    output.lines().last() == Some(SUCCESS_EXIT_MARKER)
 }
 
 /// Phrases that only a stub template contains, each with the reason shown to
