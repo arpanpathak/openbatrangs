@@ -16,6 +16,7 @@
 //! zero backtracking. Triple-quoted strings (`"""..."""`) are verbatim, so
 //! source code containing quotes and backslashes needs no JSON escaping.
 
+use super::tool::ToolName;
 use serde_json::{Map, Number, Value};
 
 /// Opens a `<calls>` block.
@@ -29,11 +30,12 @@ pub(super) fn has_calls_marker(text: &str) -> bool {
     text.contains(CALLS_OPEN)
 }
 
-/// Every valid tool call inside `<calls>...</calls>` blocks in `text`.
+/// Every valid typed tool call inside `<calls>...</calls>` blocks in `text`.
 ///
+/// Enforces the closed 11-tool [`ToolName`] terminal alphabet at parse time.
 /// Returns an empty list when no complete block is present or a block is
 /// malformed.
-pub(super) fn parse_calls_blocks(mut text: &str) -> Vec<(String, Map<String, Value>)> {
+pub(super) fn parse_calls_blocks(mut text: &str) -> Vec<(ToolName, Map<String, Value>)> {
     let mut parsed = Vec::new();
 
     while let Some(open) = text.find(CALLS_OPEN) {
@@ -67,7 +69,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse one or more `name(key=value, ...);` calls until end of block.
-    fn parse_call_list(&mut self) -> Option<Vec<(String, Map<String, Value>)>> {
+    fn parse_call_list(&mut self) -> Option<Vec<(ToolName, Map<String, Value>)>> {
         let mut calls = Vec::new();
         self.skip_ws();
 
@@ -83,9 +85,9 @@ impl<'a> Parser<'a> {
         (!calls.is_empty()).then_some(calls)
     }
 
-    /// Parse one `name(arg1=val1, arg2=val2)` invocation.
-    fn parse_call(&mut self) -> Option<(String, Map<String, Value>)> {
-        let name = self.parse_ident()?.to_string();
+    /// Parse one `name(arg1=val1, arg2=val2)` invocation against [`ToolName`].
+    fn parse_call(&mut self) -> Option<(ToolName, Map<String, Value>)> {
+        let name = ToolName::parse(self.parse_ident()?)?;
         self.skip_ws();
 
         if !self.eat('(') {
@@ -319,30 +321,31 @@ list_files();
         let calls = parse_calls_blocks(text);
 
         assert_eq!(calls.len(), 4);
-        assert_eq!(calls[0].0, "read_file");
+        assert_eq!(calls[0].0, ToolName::ReadFile);
         assert_eq!(calls[0].1["path"], json!("src/main.rs"));
         assert_eq!(calls[0].1["offset"], json!(1));
-        assert_eq!(calls[1].0, "write_file");
+        assert_eq!(calls[1].0, ToolName::WriteFile);
         assert_eq!(
             calls[1].1["content"],
             json!("fn main() {\n    println!(\"hello \\\"world\\\"\");\n}")
         );
-        assert_eq!(calls[2].0, "ask_user");
+        assert_eq!(calls[2].0, ToolName::AskUser);
         assert_eq!(calls[2].1["options"], json!(["db", "codec"]));
         assert_eq!(calls[2].1["multiple"], json!(true));
         assert_eq!(calls[2].1["ratio"], json!(0.5));
         assert_eq!(calls[2].1["neg"], json!(-2));
         assert_eq!(calls[2].1["empty"], json!([]));
-        assert_eq!(calls[3].0, "list_files");
+        assert_eq!(calls[3].0, ToolName::ListFiles);
         assert!(calls[3].1.is_empty());
     }
 
     #[test]
-    fn parses_false_bool_and_rejects_malformed_blocks() {
+    fn parses_false_bool_and_rejects_malformed_or_unknown_tools() {
         let valid =
             parse_calls_blocks("<calls>edit_file(path=\"a.rs\", replace_all=false)</calls>");
 
         assert_eq!(valid.len(), 1);
+        assert_eq!(valid[0].0, ToolName::EditFile);
         assert_eq!(valid[0].1["replace_all"], json!(false));
 
         for broken in [
@@ -356,6 +359,7 @@ list_files();
             "<calls>read_file(options=[1 2])</calls>",
             "<calls>read_file(flag=tru)</calls>",
             "<calls>123bad()</calls>",
+            "<calls>rm_rf(path=\"/\");</calls>",
         ] {
             assert!(parse_calls_blocks(broken).is_empty(), "{broken}");
         }

@@ -1350,9 +1350,9 @@ fn gemma_invocations(content: &str) -> Vec<Invocation> {
 fn calls_grammar_invocations(content: &str) -> Vec<Invocation> {
     parse_calls_blocks(content)
         .into_iter()
-        .map(|(name, arguments)| Invocation {
+        .map(|(tool_name, arguments)| Invocation {
             id: String::new(),
-            name,
+            name: tool_name.as_str().to_string(),
             arguments: Value::Object(arguments).to_string(),
         })
         .collect()
