@@ -189,7 +189,24 @@ for each installed model.
 ### Google Colab
 
 You can try openbatrangs on a Colab GPU without installing anything on your
-own machine. Open
+own machine.
+
+**Fastest path (one command in Colab Terminal, vLLM with auto GPU selection):**
+
+```sh
+# Tigress Cub v2.1 (26B-A4B MoE fine-tune: NVFP4 / FP8 / BF16 auto-selected, 24 GB+ GPU)
+curl -fsSL https://raw.githubusercontent.com/arpanpathak/openbatrangs/main/colab/tigress_cub_demo.sh | bash
+
+# Stock Gemma 4 (12B / 26B-A4B / 31B auto-selected, works on free T4 16 GB through G4 96 GB)
+curl -fsSL https://raw.githubusercontent.com/arpanpathak/openbatrangs/main/colab/gdg_gemma31b_demo.sh | bash
+```
+
+Pass a repository URL after `--` to clone it into the workspace automatically.
+See [`colab/README.md`](colab/README.md) for the full GPU tier table, when to
+pick each script, expected cold-start timing (2-4 minutes for vLLM + weights,
+instant reuse after), and notebook-cell mode (`OPENBATRANGS_NO_TUI=1`).
+
+**Notebook walkthrough (Ollama):** open
 [`colab/openbatrangs.ipynb`](https://colab.research.google.com/github/arpanpathak/openbatrangs/blob/main/colab/openbatrangs.ipynb),
 choose a GPU runtime under Runtime → Change runtime type, and run the cells in
 order. The notebook installs openbatrangs and Ollama, downloads a model, clones
