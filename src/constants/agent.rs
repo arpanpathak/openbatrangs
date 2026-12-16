@@ -83,6 +83,11 @@ pub const BROKEN_CALL_NOTE: &str = "Your previous reply wrote a tool call as tex
      not be read, so nothing ran. Call tools only through the tool-calling interface, with one \
      complete call per reply; write a long file in parts.";
 
+/// Feedback injected when an LL(1) `<calls>` block could not be parsed.
+pub const CALLS_BROKEN_CALL_NOTE: &str = "Your previous `<calls>` block could not be parsed, so \
+     nothing ran. Emit one valid `<calls> name(param=\"value\"); </calls>` block (use \
+     `\"\"\"...\"\"\"` for multi-line strings) and write nothing after `</calls>`.";
+
 /// Feedback injected when the model's reply says what it will do next but
 /// calls no tool, so the plan is not mistaken for the final answer.
 pub const PROMISE_NOTE: &str = "Your previous reply said what you will do but called no tool, \
@@ -195,10 +200,7 @@ run_command(command) - Run a shell command.
 ask_user(question, options?, multiple?) - Ask the user a concise question.
 finish(summary) - End the task with the final summary.
 
-Output:
-- You are in a terminal: never emit `<svg>`, raw HTML, or ASCII-art box tables (`+---+`).
-- Format tables as standard Markdown pipe tables (`| Col | Col |`) and code in fenced blocks.
-- Always deliver the final answer inside `finish(summary="""...""")`; do not write the final answer outside `<calls>`."#;
+Terminal output: use Markdown pipe tables (`| Col | Col |`), never raw `<svg>` or ASCII box tables."#;
 
 /// Number of identical tool calls in a row, each with the same result, after
 /// which the model is told to read the file again or change its approach.
