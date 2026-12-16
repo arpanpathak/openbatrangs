@@ -25,8 +25,5 @@ pub(crate) use config::{
     AgentMode, AgentRunConfig, ModelPrefs, agent_run_config, home_directory, model_prefs_from_cli,
     names_server, search_key, searxng_url, thor_key_file,
 };
-pub(crate) use provider_edit::{
-    add_provider, check_new_provider, clear_search_engine_url, remove_provider, save_settings,
-    set_search_engine_url,
-};
+pub(crate) use provider_edit::{add_provider, check_new_provider, remove_provider, save_settings};
 pub(crate) use providers::{ConfigFile, chosen_provider, permission_warning, user_config_path};

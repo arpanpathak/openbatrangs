@@ -66,18 +66,34 @@ fn connect(mut cli: Cli, mut config: ConfigFile) -> Result<(Cli, OllamaClient)> 
     // `--thor` searches through the Thor unless a flag or the environment
     // names a SearXNG instance, as before the config file existed.
     let file_search_url = config.search_engine_url.take().filter(|_url| !cli.thor);
-    cli.searxng_url = cli.searxng_url.or(file_search_url);
-
-    let effective_search_url = cli::searxng_url(&cli);
-    cli.config_search_key = provider_search_key(&config, &effective_search_url);
+    let provider_keys: Vec<(String, String)> = config
+        .providers
+        .values()
+        .filter_map(|provider| {
+            provider
+                .api_key
+                .as_ref()
+                .map(|key| (provider.url.trim_end_matches('/').to_string(), key.clone()))
+        })
+        .collect();
 
     let chosen = cli::chosen_provider(&cli, config)?;
     cli.provider = None;
 
     let Some((name, mut provider)) = chosen else {
+        cli.searxng_url = cli.searxng_url.or(file_search_url);
+        let effective_search_url = cli::searxng_url(&cli);
+        cli.config_search_key = matching_provider_key(&provider_keys, &effective_search_url);
+
         let client = build_client(&cli)?;
         return Ok((cli, client));
     };
+
+    let provider_search_url = provider.search_engine_url.take().filter(|_url| !cli.thor);
+    cli.searxng_url = cli.searxng_url.or(provider_search_url).or(file_search_url);
+
+    let effective_search_url = cli::searxng_url(&cli);
+    cli.config_search_key = matching_provider_key(&provider_keys, &effective_search_url);
 
     let key = match &cli.api_key_file {
         Some(key_file) => Some(read_key(key_file)?),
@@ -92,16 +108,14 @@ fn connect(mut cli: Cli, mut config: ConfigFile) -> Result<(Cli, OllamaClient)> 
     Ok((cli, client))
 }
 
-/// Match the active search engine URL against configured providers in
-/// `config.toml` and return that provider's `api_key`, if any.
-fn provider_search_key(config: &ConfigFile, search_url: &str) -> Option<String> {
+/// Match the active search engine URL against configured provider URLs and
+/// return the matching provider's `api_key`, if any.
+fn matching_provider_key(providers: &[(String, String)], search_url: &str) -> Option<String> {
     let target = search_url.trim_end_matches('/');
 
-    config.providers.values().find_map(|provider| {
-        (provider.url.trim_end_matches('/') == target)
-            .then(|| provider.api_key.clone())
-            .flatten()
-    })
+    providers
+        .iter()
+        .find_map(|(url, key)| (url == target).then(|| key.clone()))
 }
 
 /// Run the subcommand named on the command line, or the agent when none is named.
@@ -410,6 +424,21 @@ mod tests {
         assert_eq!(cli.searxng_url, None);
         assert_eq!(run_config.searxng_url, constants::cli::THOR_OPENAI_URL);
         assert_eq!(run_config.search_key.as_deref(), Some("secret"));
+        Ok(())
+    }
+
+    #[test]
+    fn provider_specific_search_engine_url_overrides_top_level() -> Result<()> {
+        let cfg = config(
+            "search_engine_url = \"http://global:8888\"\n\
+             [box]\nurl = \"http://box:8000/v1\"\napi_key = \"box-secret\"\n\
+             search_engine_url = \"http://box:8000/v1\"\n",
+        )?;
+        let (cli, _client) = connect(Cli::parse_from(["openbatrangs", "--provider", "box"]), cfg)?;
+        let run_config = cli::agent_run_config(&cli);
+
+        assert_eq!(run_config.searxng_url, "http://box:8000/v1");
+        assert_eq!(run_config.search_key.as_deref(), Some("box-secret"));
         Ok(())
     }
 

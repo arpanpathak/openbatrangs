@@ -62,6 +62,9 @@ pub(crate) struct Provider {
     pub(crate) temperature: Option<f64>,
     /// Context window in tokens when the server reports none.
     pub(crate) context: Option<u64>,
+    /// Provider-specific SearXNG / search endpoint URL, overriding the
+    /// top-level `search_engine_url` when this provider is active.
+    pub(crate) search_engine_url: Option<String>,
 }
 
 /// A provider table as written in the file.
@@ -78,6 +81,8 @@ struct ProviderBlock {
     temperature: Option<Temperature>,
     /// Context window in tokens when the server reports none.
     context: Option<u64>,
+    /// Provider-specific search engine URL.
+    search_engine_url: Option<String>,
 }
 
 /// A temperature setting: a number, or `None` for `"auto"`.
@@ -283,6 +288,7 @@ impl Provider {
             context: block
                 .context
                 .or(built_in.and_then(|provider| provider.context)),
+            search_engine_url: block.search_engine_url,
         })
     }
 
