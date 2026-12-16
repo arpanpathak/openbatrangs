@@ -48,15 +48,17 @@ pub(super) fn parse_calls_blocks(mut text: &str) -> Vec<(ToolName, Map<String, V
 
     while let Some(open) = text.find(CALLS_OPEN) {
         let after_open = &text[open + CALLS_OPEN.len()..];
+        let mut parser = Parser::new(after_open);
+
+        if let Some(calls) = parser.parse_block_body() {
+            parsed.extend(calls);
+            text = parser.rest;
+            continue;
+        }
+
         let Some(close) = after_open.find(CALLS_CLOSE) else {
             break;
         };
-
-        let body = &after_open[..close];
-
-        if let Some(calls) = Parser::new(body).parse_call_list() {
-            parsed.extend(calls);
-        }
 
         text = &after_open[close + CALLS_CLOSE.len()..];
     }
@@ -76,12 +78,12 @@ impl<'a> Parser<'a> {
         Self { rest: input }
     }
 
-    /// Parse one or more `name(key=value, ...);` calls until end of block.
-    fn parse_call_list(&mut self) -> Option<Vec<(ToolName, Map<String, Value>)>> {
+    /// Parse one or more `name(key=value, ...);` calls until `</calls>`.
+    fn parse_block_body(&mut self) -> Option<Vec<(ToolName, Map<String, Value>)>> {
         let mut calls = Vec::new();
         self.skip_ws();
 
-        while !self.rest.is_empty() {
+        while !self.rest.is_empty() && !self.rest.starts_with(CALLS_CLOSE) {
             calls.push(self.parse_call()?);
             self.skip_ws();
 
@@ -89,6 +91,8 @@ impl<'a> Parser<'a> {
                 self.skip_ws();
             }
         }
+
+        self.rest = self.rest.strip_prefix(CALLS_CLOSE)?;
 
         (!calls.is_empty()).then_some(calls)
     }
@@ -136,6 +140,10 @@ impl<'a> Parser<'a> {
             self.skip_ws();
 
             if self.eat(',') {
+                self.skip_ws();
+                if self.peek() == Some(')') {
+                    break;
+                }
                 continue;
             }
 
@@ -167,7 +175,10 @@ impl<'a> Parser<'a> {
         let after_open = self.rest.strip_prefix("\"\"\"")?;
         let end = after_open.find("\"\"\"")?;
         let raw = &after_open[..end];
-        let trimmed = raw.strip_prefix('\n').unwrap_or(raw);
+        let trimmed = raw
+            .strip_prefix("\r\n")
+            .or_else(|| raw.strip_prefix('\n'))
+            .unwrap_or(raw);
 
         self.rest = &after_open[end + 3..];
 
@@ -213,6 +224,10 @@ impl<'a> Parser<'a> {
             self.skip_ws();
 
             if self.eat(',') {
+                self.skip_ws();
+                if self.eat(']') {
+                    return Some(items);
+                }
                 continue;
             }
 
@@ -226,14 +241,16 @@ impl<'a> Parser<'a> {
 
     /// Parse `true` or `false`.
     fn parse_bool(&mut self) -> Option<bool> {
-        if let Some(after) = self.rest.strip_prefix("true") {
-            self.rest = after;
-            return Some(true);
-        }
-
-        if let Some(after) = self.rest.strip_prefix("false") {
-            self.rest = after;
-            return Some(false);
+        for (keyword, val) in [("true", true), ("false", false)] {
+            if let Some(after) = self.rest.strip_prefix(keyword)
+                && !after
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                self.rest = after;
+                return Some(val);
+            }
         }
 
         None
@@ -386,5 +403,27 @@ list_files();
         assert!(uses_calls_grammar("arpanpathak/tigress-cub"));
         assert!(!uses_calls_grammar("gemma4:26b"));
         assert!(!uses_calls_grammar("deepseek-chat"));
+    }
+
+    #[test]
+    fn handles_closing_tag_inside_strings_and_trailing_commas() {
+        let text = r#"<calls>
+write_file(path="doc.md", content="""
+Example: <calls>list_files();</calls>
+""",);
+edit_file(path="parser.rs", old_string="</calls>", new_string="</calls>",);
+</calls>"#;
+
+        let calls = parse_calls_blocks(text);
+
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, ToolName::WriteFile);
+        assert_eq!(
+            calls[0].1["content"],
+            json!("Example: <calls>list_files();</calls>\n")
+        );
+        assert_eq!(calls[1].0, ToolName::EditFile);
+        assert_eq!(calls[1].1["old_string"], json!("</calls>"));
+        assert!(parse_calls_blocks("<calls>edit_file(replace_all=true_flag)</calls>").is_empty());
     }
 }

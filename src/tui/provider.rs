@@ -13,7 +13,7 @@
 
 use super::app::{App, PickerPurpose, ProviderChoice};
 use crate::cli::{Cli, ConfigFile, add_provider, names_server, save_settings};
-use crate::constants::cli::{BUILT_IN_PROVIDERS, DEFAULT_OLLAMA_URL};
+use crate::constants::cli::{BUILT_IN_PROVIDERS, DEFAULT_OLLAMA_URL, DEFAULT_SEARXNG_URL};
 use crate::ollama::OllamaClient;
 use std::borrow::Cow;
 
@@ -180,23 +180,35 @@ impl App {
     /// command, with its key and its thinking and temperature settings. The
     /// model is chosen again for the new server.
     pub(super) async fn switch_provider(&mut self, name: &str) -> anyhow::Result<()> {
-        let mut provider = ConfigFile::load(&self.config_path)?.into_provider(name)?;
+        let mut config = ConfigFile::load(&self.config_path)?;
+        let file_search_url = config.search_engine_url.take();
+        let provider_keys: Vec<(String, String)> = config
+            .providers
+            .values()
+            .filter_map(|provider| {
+                provider
+                    .api_key
+                    .as_ref()
+                    .map(|key| (provider.url.trim_end_matches('/').to_string(), key.clone()))
+            })
+            .collect();
+        let mut provider = config.into_provider(name)?;
         let think = provider.think.unwrap_or(true);
         let key = provider.api_key.take();
-        let search_url = provider.search_engine_url.take();
-        let client = provider.client(key.clone(), think)?;
+        let search_url = provider
+            .search_engine_url
+            .take()
+            .or(file_search_url)
+            .unwrap_or_else(|| DEFAULT_SEARXNG_URL.to_string());
+        let trimmed_search_url = search_url.trim().trim_end_matches('/').to_string();
+        let client = provider.client(key, think)?;
 
         self.run_config.think = think;
         self.run_config.temperature = provider.temperature;
-
-        if let Some(url) = search_url {
-            let trimmed = url.trim_end_matches('/').to_string();
-
-            self.run_config.search_key = (trimmed == provider.url.trim_end_matches('/'))
-                .then_some(key)
-                .flatten();
-            self.run_config.searxng_url = trimmed;
-        }
+        self.run_config.search_key = provider_keys
+            .iter()
+            .find_map(|(url, api_key)| (url == &trimmed_search_url).then(|| api_key.clone()));
+        self.run_config.searxng_url = trimmed_search_url;
 
         self.provider = Some(name.to_string());
         self.notice(format!("✅ Provider {name} ({})", client.base_url));
@@ -638,5 +650,26 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("/provider [name]"))
         );
+    }
+
+    #[tokio::test]
+    async fn switching_providers_updates_and_resets_search_engine_url_and_key() -> anyhow::Result<()>
+    {
+        let server_url = served_model_server().await;
+        let mut app = app_with_config(&format!(
+            "[thor]\nurl = \"{DEFAULT_SEARXNG_URL}\"\napi_key = \"thor-secret\"\n\
+             [custom]\nurl = \"{server_url}\"\napi_key = \"custom-secret\"\n\
+             search_engine_url = \"{server_url}/\"\n\
+             [plain]\nurl = \"{server_url}\"\n"
+        ))?;
+
+        app.switch_provider("custom").await?;
+        assert_eq!(app.run_config.searxng_url, server_url);
+        assert_eq!(app.run_config.search_key.as_deref(), Some("custom-secret"));
+
+        app.switch_provider("plain").await?;
+        assert_eq!(app.run_config.searxng_url, DEFAULT_SEARXNG_URL);
+        assert_eq!(app.run_config.search_key.as_deref(), Some("thor-secret"));
+        Ok(())
     }
 }
