@@ -172,7 +172,8 @@ When you are stuck:
 
 Finishing:
 - Finish only when every part of the request is done and checked; a plan or a partial change is not done.
-- End with finish. Its summary is the only text the user reads: for a question, the complete answer, with its code, quotes and URLs; for a change, what was done and what the checks reported."#;
+- End with finish. Its summary is the only text the user reads: for a question, the complete answer, with its code, quotes and URLs; for a change, what was done and what the checks reported.
+- You are in a terminal: use standard Markdown pipe tables (`| Col | Col |`) and fenced code blocks; never emit raw `<svg>`, HTML, or ASCII-art box tables."#;
 
 /// System prompt for models trained on the LL(1) `<calls>` tool grammar
 /// (Tigress Cub). Sent without OpenAI `tools` JSON schemas so the server does
@@ -192,7 +193,12 @@ append_file(path, content) - Append to a file.
 edit_file(path, old_string, new_string, replace_all?) - Deterministic exact-match edit.
 run_command(command) - Run a shell command.
 ask_user(question, options?, multiple?) - Ask the user a concise question.
-finish(summary) - End the task with the final summary."#;
+finish(summary) - End the task with the final summary.
+
+Output:
+- You are in a terminal: never emit `<svg>`, raw HTML, or ASCII-art box tables (`+---+`).
+- Format tables as standard Markdown pipe tables (`| Col | Col |`) and code in fenced blocks.
+- Always deliver the final answer inside `finish(summary="""...""")`; do not write the final answer outside `<calls>`."#;
 
 /// Number of identical tool calls in a row, each with the same result, after
 /// which the model is told to read the file again or change its approach.
