@@ -174,6 +174,26 @@ Finishing:
 - Finish only when every part of the request is done and checked; a plan or a partial change is not done.
 - End with finish. Its summary is the only text the user reads: for a question, the complete answer, with its code, quotes and URLs; for a change, what was done and what the checks reported."#;
 
+/// System prompt for models trained on the LL(1) `<calls>` tool grammar
+/// (Tigress Cub). Sent without OpenAI `tools` JSON schemas so the server does
+/// not inject a competing tool-call template.
+pub const CALLS_SYSTEM_PROMPT: &str = r#"You are a Staff Engineer. Think concisely, then emit one `<calls>` block per turn.
+
+Format: `<calls> name(param="value"); </calls>` (use `"""..."""` for multi-line verbatim strings). Write nothing after `</calls>`.
+
+Tools:
+list_files(path?) - List files under path.
+read_file(path, offset?, limit?) - Read lines of a file.
+grep_files(pattern, path?, max_results?) - Regex-search files.
+web_search(query) - Search the web.
+web_read(url) - Read a web page.
+write_file(path, content) - Create a new file.
+append_file(path, content) - Append to a file.
+edit_file(path, old_string, new_string, replace_all?) - Deterministic exact-match edit.
+run_command(command) - Run a shell command.
+ask_user(question, options?, multiple?) - Ask the user a concise question.
+finish(summary) - End the task with the final summary."#;
+
 /// Number of identical tool calls in a row, each with the same result, after
 /// which the model is told to read the file again or change its approach.
 pub const REPEATED_CALL_WARNING: usize = 3;

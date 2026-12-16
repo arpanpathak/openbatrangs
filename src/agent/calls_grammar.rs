@@ -25,6 +25,14 @@ const CALLS_OPEN: &str = "<calls>";
 /// Closes a `<calls>` block.
 const CALLS_CLOSE: &str = "</calls>";
 
+/// Whether `model` uses the LL(1) `<calls>` grammar natively instead of
+/// OpenAI `tools` JSON schemas.
+pub(super) fn uses_calls_grammar(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+
+    lower.contains("tigress_cub") || lower.contains("tigress-cub")
+}
+
 /// Whether `text` contains a `<calls>` block marker.
 pub(super) fn has_calls_marker(text: &str) -> bool {
     text.contains(CALLS_OPEN)
@@ -369,5 +377,14 @@ list_files();
     fn detects_calls_marker_in_raw_text() {
         assert!(has_calls_marker("<calls>list_files();"));
         assert!(!has_calls_marker("plain answer without tags"));
+    }
+
+    #[test]
+    fn selects_calls_grammar_for_tigress_cub_models() {
+        assert!(uses_calls_grammar("tigress_cub"));
+        assert!(uses_calls_grammar("tigress_cub-fp8"));
+        assert!(uses_calls_grammar("arpanpathak/tigress-cub"));
+        assert!(!uses_calls_grammar("gemma4:26b"));
+        assert!(!uses_calls_grammar("deepseek-chat"));
     }
 }

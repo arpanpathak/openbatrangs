@@ -18,7 +18,7 @@
 //! - llama.cpp server, router mode: <https://github.com/ggml-org/llama.cpp/tree/master/tools/server>
 
 use super::Question;
-use super::calls_grammar::{has_calls_marker, parse_calls_blocks};
+use super::calls_grammar::{has_calls_marker, parse_calls_blocks, uses_calls_grammar};
 use super::context::{context_use, max_prompt_chars, truncate_chars};
 use super::environment::{environment_facts, project_has_build_manifest};
 use super::execute::{absolute_paths, run_tool_call};
@@ -34,9 +34,10 @@ use super::{
     earlier_turns_section, effective_context, ensure_workspace_exists,
 };
 use crate::constants::agent::{
-    BROKEN_CALL_NOTE, CHARS_PER_TOKEN, CONTEXT_RESERVE_TOKENS, CUT_REPLY_NOTE, EMPTY_TURN_NUDGE,
-    MAX_OUTPUT_TOKENS, MIN_OUTPUT_TOKENS, MIN_TOOL_RESULT_CHARS, NATIVE_SYSTEM_PROMPT,
-    PROMISE_NOTE, PROMISE_PHRASES, RUNAWAY_NOTE, TOOL_CHOICE_AUTO, TOOL_CHOICE_REQUIRED,
+    BROKEN_CALL_NOTE, CALLS_SYSTEM_PROMPT, CHARS_PER_TOKEN, CONTEXT_RESERVE_TOKENS, CUT_REPLY_NOTE,
+    EMPTY_TURN_NUDGE, MAX_OUTPUT_TOKENS, MIN_OUTPUT_TOKENS, MIN_TOOL_RESULT_CHARS,
+    NATIVE_SYSTEM_PROMPT, PROMISE_NOTE, PROMISE_PHRASES, RUNAWAY_NOTE, TOOL_CHOICE_AUTO,
+    TOOL_CHOICE_REQUIRED,
 };
 use crate::ollama::{Delta, OllamaClient, ToolCallDelta};
 use crate::sampling::Sampling;
@@ -497,6 +498,9 @@ struct Run<'a, R, C> {
     prompt_budget: usize,
     /// Whether the model is asked to think, from `--no-think` on the client.
     think: bool,
+    /// Whether this model uses the LL(1) `<calls>` grammar natively instead of
+    /// OpenAI `tools` JSON schemas.
+    calls_grammar: bool,
     /// Whether the project has a build or test manifest, so changed files
     /// need a passing check before the run may finish.
     needs_check: bool,
@@ -573,7 +577,12 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         });
         fit_to_budget(&mut self.messages, self.prompt_budget);
 
-        let prompt_chars = total_chars(&self.messages) + tools_schema().to_string().len();
+        let schema_chars = if self.calls_grammar {
+            0
+        } else {
+            tools_schema().to_string().len()
+        };
+        let prompt_chars = total_chars(&self.messages) + schema_chars;
         self.reporter
             .report(AgentEvent::Context(context_use(prompt_chars, self.num_ctx)));
 
@@ -586,7 +595,9 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         // whole budget on the answer instead of thinking first.
         let think = self.think && self.cut_retries == 0;
         let mut body = request_body(self.model, &self.messages, self.num_ctx, think);
-        body["tool_choice"] = json!(self.tool_choice);
+        if !self.calls_grammar {
+            body["tool_choice"] = json!(self.tool_choice);
+        }
         Sampling::for_model(self.model, self.config.temperature).write_to(&mut body);
 
         let reply = stream_turn(self.client, body, self.reporter, self.config.show_thinking).await;
@@ -623,8 +634,11 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
             return state_for_text(turn.content);
         }
 
-        self.reporter
-            .notice("\n⚠️ The model wrote its tool call as text; executing it anyway.".to_string());
+        if !self.calls_grammar {
+            self.reporter.notice(
+                "\n⚠️ The model wrote its tool call as text; executing it anyway.".to_string(),
+            );
+        }
 
         State::RunTools(Turn { calls, ..turn })
     }
@@ -997,6 +1011,7 @@ pub(super) async fn run_native_agent<'a, R: Reporter, C: Confirmer>(
         transcript,
     } = continuation.unwrap_or_default();
     let think = config.think;
+    let calls_grammar = uses_calls_grammar(model);
     let resuming = resume.is_some();
     let context_cap = config.max_ctx.or(client.default_context_cap());
     let num_ctx = effective_context(config.model_context, context_cap);
@@ -1006,6 +1021,7 @@ pub(super) async fn run_native_agent<'a, R: Reporter, C: Confirmer>(
         task: &opening_task,
         earlier: &earlier_turns_section(&earlier, num_ctx),
         think,
+        calls_grammar,
     };
     let messages = seed_messages(config, &opening, resume);
 
@@ -1022,6 +1038,7 @@ pub(super) async fn run_native_agent<'a, R: Reporter, C: Confirmer>(
         num_ctx,
         prompt_budget: prompt_budget(num_ctx),
         think,
+        calls_grammar,
         needs_check: project_has_build_manifest(&config.cwd),
         step: 0,
         empty_retries: 0,
@@ -1073,6 +1090,17 @@ struct Opening<'a> {
     earlier: &'a str,
     /// Whether the model is asked to think.
     think: bool,
+    /// Whether the model uses the LL(1) `<calls>` grammar natively.
+    calls_grammar: bool,
+}
+
+/// System prompt matching the active tool protocol.
+fn system_prompt(calls_grammar: bool) -> &'static str {
+    if calls_grammar {
+        CALLS_SYSTEM_PROMPT
+    } else {
+        NATIVE_SYSTEM_PROMPT
+    }
 }
 
 /// The opening messages: the stored conversation plus the new task when
@@ -1093,7 +1121,7 @@ fn seed_messages(
 /// The system prompt and initial user turn for a fresh run.
 fn fresh_messages(config: &AgentConfig, opening: &Opening) -> Vec<Message> {
     vec![
-        Message::System(NATIVE_SYSTEM_PROMPT.to_string()),
+        Message::System(system_prompt(opening.calls_grammar).to_string()),
         Message::User(initial_user_message(config, opening)),
     ]
 }
@@ -1179,7 +1207,10 @@ fn initial_user_message(config: &AgentConfig, opening: &Opening) -> String {
 
     match opening.think {
         true => task,
-        false => format!("Instructions (highest priority):\n{NATIVE_SYSTEM_PROMPT}\n\n{task}"),
+        false => format!(
+            "Instructions (highest priority):\n{}\n\n{task}",
+            system_prompt(opening.calls_grammar)
+        ),
     }
 }
 
@@ -1272,16 +1303,17 @@ fn parse_arguments(raw: &str) -> Value {
 
 /// Build the `/chat/completions` body for one turn.
 ///
-/// The tool schema goes with every request, so it counts toward the prompt
-/// that `max_tokens` leaves room for.
+/// Models trained on the LL(1) `<calls>` grammar omit `tools` and `tool_choice`
+/// so the server does not inject a competing tool-call template, and serialize
+/// tool results as `<results>...</results>` user messages.
 fn request_body(model: &str, messages: &[Message], num_ctx: u64, think: bool) -> Value {
+    if uses_calls_grammar(model) {
+        return calls_request_body(model, messages, num_ctx, think);
+    }
+
     let tools = tools_schema();
     let prompt = total_chars(messages) + tools.to_string().len();
-    let prompt_tokens = (prompt as f64 / CHARS_PER_TOKEN).ceil() as u64;
-    let max_tokens = num_ctx
-        .saturating_sub(prompt_tokens)
-        .saturating_sub(CONTEXT_RESERVE_TOKENS)
-        .clamp(MIN_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS);
+    let max_tokens = reply_max_tokens(prompt, num_ctx);
 
     json!({
         "model": model,
@@ -1292,6 +1324,82 @@ fn request_body(model: &str, messages: &[Message], num_ctx: u64, think: bool) ->
         "stream": true,
         "chat_template_kwargs": { "enable_thinking": think },
     })
+}
+
+/// Build a `/chat/completions` body for an LL(1) `<calls>` model without
+/// OpenAI `tools` schemas.
+fn calls_request_body(model: &str, messages: &[Message], num_ctx: u64, think: bool) -> Value {
+    let max_tokens = reply_max_tokens(total_chars(messages), num_ctx);
+
+    json!({
+        "model": model,
+        "messages": calls_messages_json(messages),
+        "max_tokens": max_tokens,
+        "stream": true,
+        "chat_template_kwargs": { "enable_thinking": think },
+    })
+}
+
+/// Remaining output token budget for a prompt of `prompt_chars`.
+fn reply_max_tokens(prompt_chars: usize, num_ctx: u64) -> u64 {
+    let prompt_tokens = (prompt_chars as f64 / CHARS_PER_TOKEN).ceil() as u64;
+
+    num_ctx
+        .saturating_sub(prompt_tokens)
+        .saturating_sub(CONTEXT_RESERVE_TOKENS)
+        .clamp(MIN_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS)
+}
+
+/// Render `messages` for an LL(1) `<calls>` model: assistant turns carry raw
+/// `<calls>` content without `tool_calls`, and consecutive tool results fold
+/// into one `<results>...</results>` user message.
+fn calls_messages_json(messages: &[Message]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(messages.len());
+    let mut call_names: Vec<(String, String)> = Vec::new();
+    let mut pending_results: Vec<String> = Vec::new();
+
+    for message in messages {
+        match message {
+            Message::Tool { id, content } => {
+                let name = call_names
+                    .iter()
+                    .find(|(call_id, _)| call_id == id)
+                    .map_or("tool", |(_, name)| name.as_str());
+                pending_results.push(format!("{name}: {content}"));
+            }
+            other => {
+                flush_calls_results(&mut out, &mut pending_results);
+                match other {
+                    Message::Assistant {
+                        content,
+                        reasoning,
+                        calls,
+                    } => {
+                        call_names = calls
+                            .iter()
+                            .map(|call| (call.id.clone(), call.name.clone()))
+                            .collect();
+                        out.push(assistant_json(content, reasoning, &[]));
+                    }
+                    _ => out.push(other.to_json()),
+                }
+            }
+        }
+    }
+
+    flush_calls_results(&mut out, &mut pending_results);
+    out
+}
+
+/// Append queued `<calls>` tool results as a single `<results>` user message.
+fn flush_calls_results(out: &mut Vec<Value>, pending: &mut Vec<String>) {
+    if pending.is_empty() {
+        return;
+    }
+
+    let body = format!("<results>\n{}\n</results>", pending.join("\n"));
+    pending.clear();
+    out.push(json!({ "role": "user", "content": body }));
 }
 
 /// Parse tool calls the model wrote as plain text instead of using the
@@ -2370,6 +2478,7 @@ mod tests {
             task: "write it",
             earlier: "",
             think,
+            calls_grammar: false,
         };
 
         let thinking = initial_user_message(&config, &opening(true));
@@ -2502,6 +2611,7 @@ mod tests {
             task: "use the other API instead",
             earlier: "",
             think: true,
+            calls_grammar: false,
         };
 
         let messages = seed_messages(&config, &opening, Some(prior));
@@ -2525,6 +2635,7 @@ mod tests {
             task: "task",
             earlier: "",
             think: true,
+            calls_grammar: false,
         };
 
         let messages = seed_messages(&config, &opening, Some(bad_history));
@@ -3532,5 +3643,99 @@ mod tests {
             &mut log,
         );
         assert!(printer.turn.is_runaway);
+    }
+
+    #[test]
+    fn tigress_cub_request_omits_openai_tools_and_folds_results_into_xml() {
+        let messages = vec![
+            Message::System(CALLS_SYSTEM_PROMPT.to_string()),
+            Message::User("list files".to_string()),
+            Message::Assistant {
+                content: "<calls>\nlist_files();\n</calls>".to_string(),
+                reasoning: "Check workspace.".to_string(),
+                calls: vec![Invocation {
+                    id: "call_1_0".to_string(),
+                    name: "list_files".to_string(),
+                    arguments: "{}".to_string(),
+                }],
+            },
+            Message::Tool {
+                id: "call_1_0".to_string(),
+                content: "src/main.rs".to_string(),
+            },
+        ];
+
+        let body = request_body("tigress_cub", &messages, 8_192, true);
+
+        assert!(body.get("tools").is_none());
+        assert!(body.get("tool_choice").is_none());
+        let wire = body["messages"].as_array().expect("messages array");
+        assert_eq!(wire.len(), 4);
+        assert!(wire[2].get("tool_calls").is_none());
+        assert_eq!(wire[2]["reasoning_content"], json!("Check workspace."));
+        assert_eq!(wire[3]["role"], json!("user"));
+        assert_eq!(
+            wire[3]["content"],
+            json!("<results>\nlist_files: src/main.rs\n</results>")
+        );
+    }
+
+    #[tokio::test]
+    async fn tigress_cub_runs_end_to_end_with_calls_grammar() -> Result<()> {
+        let root = crate::test_support::unique_temp_dir("openbatrangs-calls-e2e");
+        std::fs::write(root.join("hello.rs"), "fn main() {}\n")?;
+        let replies = vec![
+            Reply::openai_stream(&[text_delta("<calls>\nlist_files();\n</calls>")]),
+            Reply::openai_stream(&[text_delta(
+                "<calls>\nfinish(summary=\"Found hello.rs\");\n</calls>",
+            )]),
+        ];
+        let (url, recorded) = serve_and_record(replies).await?;
+        let client = OllamaClient::openai(&url, None, true)?;
+        let config = test_config(&root, 4);
+        let mut reporter = RecordingReporter::default();
+        let mut confirmer = FixedConfirmer::new(true);
+
+        run_native_agent(
+            &config,
+            &client,
+            "tigress_cub",
+            "check files",
+            None,
+            &mut reporter,
+            &mut confirmer,
+        )
+        .await?;
+
+        assert!(reporter.output.contains("Found hello.rs"));
+        assert!(
+            !reporter
+                .output
+                .contains("The model wrote its tool call as text")
+        );
+        let requests = recorded.await??;
+        assert_eq!(requests.len(), 2);
+        let first: Value = serde_json::from_str(&requests[0])?;
+        assert!(first.get("tools").is_none());
+        assert!(first.get("tool_choice").is_none());
+        assert!(
+            first["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("<calls> name(param=\"value\"); </calls>"))
+        );
+        let second: Value = serde_json::from_str(&requests[1])?;
+        assert!(
+            second["messages"]
+                .as_array()
+                .is_some_and(|msgs| msgs.iter().any(|m| {
+                    m["role"] == json!("user")
+                        && m["content"].as_str().is_some_and(|c| {
+                            c.contains("<results>\nlist_files:") && c.contains("hello.rs")
+                        })
+                }))
+        );
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 }
