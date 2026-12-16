@@ -395,6 +395,10 @@ struct TurnPrinter {
     pending_tag: String,
     /// Bytes received inside the active `<calls>` block.
     calls_bytes: usize,
+    /// Tool name parsed from the start of the active `<calls>` block, if seen.
+    calls_name: String,
+    /// Raw buffer after `<calls>` until the first tool name is extracted.
+    calls_head: String,
 }
 
 impl TurnPrinter {
@@ -408,6 +412,8 @@ impl TurnPrinter {
             in_calls_block: false,
             pending_tag: String::new(),
             calls_bytes: 0,
+            calls_name: String::new(),
+            calls_head: String::new(),
         }
     }
 
@@ -501,13 +507,23 @@ impl TurnPrinter {
         }
     }
 
-    /// Report live drafting progress while an LL(1) `<calls>` block streams.
+    /// Report live drafting progress while an LL(1) `<calls>` block streams,
+    /// using the real tool name (e.g. `write_file`, `finish`) once parsed.
     fn report_calls_progress<R: Reporter>(&mut self, chunk: &str, reporter: &mut R) {
         let delta_chars = chunk.chars().count();
         self.calls_bytes += chunk.len();
+
+        if self.calls_name.is_empty() {
+            self.calls_head.push_str(chunk);
+            if let Some(name) = extract_calls_tool_name(&self.calls_head) {
+                self.calls_name = name.to_string();
+                self.calls_head.clear();
+            }
+        }
+
         if delta_chars > 0 {
             reporter.report(AgentEvent::ToolCallProgress {
-                name: "calls".to_string(),
+                name: self.calls_name.clone(),
                 bytes: self.calls_bytes,
                 delta_chars,
             });
@@ -552,6 +568,16 @@ impl TurnPrinter {
 
         self.turn
     }
+}
+
+/// Extract the first tool identifier from the opening of a `<calls>` block
+/// once its terminating `(` or whitespace has arrived.
+fn extract_calls_tool_name(head: &str) -> Option<&str> {
+    let body = head.strip_prefix("<calls>").unwrap_or(head).trim_start();
+    let end = body.find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')?;
+    let ident = &body[..end];
+
+    (!ident.is_empty()).then_some(ident)
 }
 
 /// Byte length of the longest suffix of `text` that is a non-empty strict
