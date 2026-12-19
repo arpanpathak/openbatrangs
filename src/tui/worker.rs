@@ -8,7 +8,7 @@ use crate::cli::{AgentMode, AgentRunConfig, ModelPrefs};
 use crate::constants::tui::CHAT_SYSTEM_PROMPT;
 use crate::model_select::{calculate_memory_budget, resolve_model, resolve_model_context};
 use crate::models::ModelScore;
-use crate::ollama::{ChatMessage, ChatRequest, Delta, OllamaClient, Role};
+use crate::ollama::{ChatMessage, ChatRequest, Delta, OllamaClient, OllamaModel, Role};
 use crate::sampling::Sampling;
 use crate::update::{Installer, NewRelease, UpdateCheck, daily_check};
 use anyhow::Result;
@@ -38,6 +38,15 @@ pub(crate) enum UiEvent {
     },
     /// The `/setup` background task completed with the given result.
     SetupDone(Result<(), String>),
+    /// The model list fetched in the background for a server.
+    ModelsLoaded {
+        /// Base URL of the server that answered.
+        server_url: String,
+        /// Whether the server speaks the OpenAI-compatible API.
+        is_openai: bool,
+        /// Models listed by the server.
+        models: Vec<OllamaModel>,
+    },
     /// The agent worker needs a y/n decision from the TUI user.
     ConfirmRequest {
         /// Human-readable prompt describing the action to confirm.
@@ -65,6 +74,35 @@ pub(crate) enum UiEvent {
 
 /// A stream of reply deltas from [`OllamaClient::chat_stream`].
 type DeltaStream = Pin<Box<dyn Stream<Item = Result<Delta>> + Send + 'static>>;
+
+/// Fetch the models of `client` in the background and report them to the TUI.
+///
+/// Provider selection stays instant: the event loop never waits for the
+/// server's `/models` request, and an unreachable server only leaves the
+/// model on auto-selection.
+pub(super) fn refresh_models_in_background(
+    client: OllamaClient,
+    tx: mpsc::UnboundedSender<UiEvent>,
+) {
+    tokio::spawn(async move {
+        let models = tokio::time::timeout(MODEL_LIST_TIMEOUT, client.tags())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        send_event(
+            &tx,
+            UiEvent::ModelsLoaded {
+                server_url: client.base_url.clone(),
+                is_openai: client.is_openai(),
+                models,
+            },
+        );
+    });
+}
+
+/// How long a background model-list request may wait before giving up.
+const MODEL_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Send an event to the TUI event loop.
 ///

@@ -55,16 +55,6 @@ pub const MIN_TOOL_RESULT_CHARS: usize = 512;
 /// Prefix of the user messages that carry a tool's output in the JSON loop.
 pub const TOOL_RESULT_PREFIX: &str = "Tool result:";
 
-/// `tool_choice` the native loop sends first: served models such as Gemma
-/// on vLLM then call a tool instead of answering in plain text, and the
-/// `finish` tool is the exit.
-pub const TOOL_CHOICE_REQUIRED: &str = "required";
-
-/// `tool_choice` for the rest of a run once the server has answered
-/// `required` with HTTP 400, as DeepSeek in thinking mode and Anthropic's
-/// newest models do.
-pub const TOOL_CHOICE_AUTO: &str = "auto";
-
 /// Feedback injected when the model produced an empty turn in the native loop.
 pub const EMPTY_TURN_NUDGE: &str = "Your previous turn produced no answer or tool call. \
      Continue the task now: call the necessary tools to inspect or change files; \
@@ -77,11 +67,12 @@ pub const CUT_REPLY_NOTE: &str = "Your previous reply reached the output limit a
      most about 200 lines: call write_file with the first part, then append_file with each \
      next part, one call per reply. Do not repeat parts already written.";
 
-/// Feedback injected when the model's reply holds a tool call written as text
-/// that cannot be read, such as Gemma's own call syntax cut off partway.
-pub const BROKEN_CALL_NOTE: &str = "Your previous reply wrote a tool call as text, and it could \
-     not be read, so nothing ran. Call tools only through the tool-calling interface, with one \
-     complete call per reply; write a long file in parts.";
+/// Feedback injected when the model's reply holds a tool call that cannot be
+/// read.
+pub const BROKEN_CALL_NOTE: &str = "Your previous reply wrote a tool call as text, and it \
+     could not be read, so nothing ran. Emit one valid `<calls> name(param=\"value\"); </calls>` block with \
+     its opening and closing tags exactly once, end every call with `;`, use `\"\"\"...\"\"\"` \
+     for multi-line values or code, and write nothing after `</calls>`.";
 
 /// Feedback injected when the model's reply says what it will do next but
 /// calls no tool, so the plan is not mistaken for the final answer.
@@ -154,6 +145,7 @@ Questions and work:
 - A request about this project needs the tools. List and read the relevant files before you change anything; never guess what a file contains.
 
 Changing files:
+- Follow the workspace's existing directory layout: list directories first and put moved or new files inside the matching existing directory instead of creating parallel modules; never delete an existing directory to replace it.
 - Change an existing file with edit_file for small targeted edits. Copy old_string exactly from what read_file returned, including indentation, and keep it to the lines that change plus enough context to be unique. Make one edit per change.
 - Create a new file or cleanly rewrite a file you have already read or created with write_file (no need to delete the file first with rm). One reply holds at most about 300 lines cleanly, so write a longer file in parts: write_file with the first part, then append_file with each next part, one part per reply, never repeating a part.
 - When edit_file cannot find old_string, read the file again and copy the exact text, or rewrite the file cleanly with write_file.
@@ -175,30 +167,32 @@ Finishing:
 - End with finish. Its summary is the only text the user reads: for a question, the complete answer, with its code, quotes and URLs; for a change, what was done and what the checks reported.
 - You are in a terminal: use standard Markdown pipe tables (`| Col | Col |`) and fenced code blocks; never emit raw `<svg>`, HTML, or ASCII-art box tables."#;
 
-/// System prompt for models trained on the LL(1) `<calls>` tool grammar
-/// (Tigress Cub). Sent without OpenAI `tools` JSON schemas so the server does
-/// not inject a competing tool-call template.
-pub const CALLS_SYSTEM_PROMPT: &str = r#"You are a Staff Engineer. Think concisely, then emit one `<calls>` block per turn.
-
-Format: `<calls> name(param="value"); </calls>` (use `"""..."""` for multi-line verbatim strings). Write nothing after `</calls>`.
+/// Tool-cell protocol for the model-independent LL(1) `<calls>` grammar.
+/// Sent without OpenAI `tools` JSON schemas so no competing template is
+/// injected by the server.
+pub const CALLS_SYSTEM_PROMPT: &str = r#"Tool-call protocol (LL(1) grammar):
+- Wrap all calls for a step in one block: `<calls> name(param="value"); </calls>`.
+- Include the opening `<calls>` and closing `</calls>` tags exactly once, and end every call with `;`.
+- Use `"""..."""` for multi-line values, source code, and any string containing quotes or backslashes. Text inside `"""..."""` is copied verbatim, so do not escape quotes or backslashes there.
+- Write nothing after `</calls>`.
+- Use only this pure function-call format.
 
 Tools:
-list_files(path?) - List files under path.
-read_file(path, offset?, limit?) - Read lines of a file.
-grep_files(pattern, path?, max_results?) - Regex-search files.
-web_search(query) - Search the web.
-web_read(url) - Read a web page.
-write_file(path, content) - Create a new file.
-append_file(path, content) - Append to a file.
-edit_file(path, old_string, new_string, replace_all?) - Deterministic exact-match edit.
-run_command(command) - Run a shell command.
-ask_user(question, options?, multiple?) - Ask the user a concise question.
-finish(summary) - End the task with the final summary.
+- `list_files(path?)` - List files under a path.
+- `read_file(path, offset?, limit?, max_chars?)` - Read lines from a file.
+- `grep_files(pattern, path?, max_results?)` - Search file contents with a regular expression.
+- `web_search(query)` - Search the web for documentation.
+- `web_read(url)` - Read a public web page.
+- `write_file(path, text)` - Create a new file or replace an existing file.
+- `append_file(path, text)` - Append text to an existing file.
+- `edit_file(file_path, old_string, new_string, replace_all?)` - Replace an exact string in an existing file.
+- `run_command(command)` - Run a shell command in the workspace.
+- `ask_user(question, options?, multiple?)` - Ask the user a concise question.
+- `finish(summary)` - End the task with the final summary.
 
-Output:
-- You are in a terminal: never emit `<svg>`, raw HTML, or ASCII-art box tables (`+---+`).
-- Format tables as standard Markdown pipe tables (`| Col | Col |`) and code in fenced blocks.
-- Always deliver the final answer inside `finish(summary="""...""")`; do not write the final answer outside `<calls>`."#;
+Delivery:
+- Deliver the final answer only inside `finish(summary="""...""")`.
+- Use standard Markdown pipe tables and fenced code blocks in terminal output; never emit raw `<svg>`, HTML, or ASCII-art box tables."#;
 
 /// Number of identical tool calls in a row, each with the same result, after
 /// which the model is told to read the file again or change its approach.

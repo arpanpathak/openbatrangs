@@ -46,7 +46,7 @@ impl App {
             "exit" | "quit" => self.should_quit = true,
             "models" => self.show_model_picker(client).await?,
             "model" => self.handle_model_command(client, arg).await?,
-            "provider" => self.handle_provider_command(arg).await?,
+            "provider" => self.handle_provider_command(arg, tx)?,
             "pull" => self.handle_pull_command(client, arg, tx),
             "read-only" => self.toggle_read_only(),
             "confirm" => self.toggle_confirm(),
@@ -213,13 +213,17 @@ impl App {
     /// # Parameters
     ///
     /// - `name`: provider name, or empty to open the picker.
-    async fn handle_provider_command(&mut self, name: &str) -> anyhow::Result<()> {
+    fn handle_provider_command(
+        &mut self,
+        name: &str,
+        tx: &mpsc::UnboundedSender<UiEvent>,
+    ) -> anyhow::Result<()> {
         if name.is_empty() {
             self.open_provider_picker();
             return Ok(());
         }
 
-        self.switch_provider(name).await
+        self.switch_provider(name, tx)
     }
 
     /// Start downloading a model from the Ollama registry in the background.
