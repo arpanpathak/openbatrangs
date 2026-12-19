@@ -159,22 +159,24 @@ pub(super) enum ToolName {
 }
 
 impl ToolName {
+    /// Every tool name in the closed grammar alphabet, in a stable order.
+    pub(super) const ALL: [Self; 11] = [
+        Self::ListFiles,
+        Self::ReadFile,
+        Self::GrepFiles,
+        Self::WebSearch,
+        Self::WebRead,
+        Self::WriteFile,
+        Self::AppendFile,
+        Self::EditFile,
+        Self::RunCommand,
+        Self::Finish,
+        Self::AskUser,
+    ];
+
     /// Parse a wire tool name into a typed [`ToolName`], or `None` if unknown.
     pub(super) fn parse(name: &str) -> Option<Self> {
-        match name {
-            "list_files" => Some(Self::ListFiles),
-            "read_file" => Some(Self::ReadFile),
-            "grep_files" => Some(Self::GrepFiles),
-            "web_search" => Some(Self::WebSearch),
-            "web_read" => Some(Self::WebRead),
-            "write_file" => Some(Self::WriteFile),
-            "append_file" => Some(Self::AppendFile),
-            "edit_file" => Some(Self::EditFile),
-            "run_command" => Some(Self::RunCommand),
-            "finish" => Some(Self::Finish),
-            "ask_user" => Some(Self::AskUser),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|tool| tool.as_str() == name)
     }
 
     /// Canonical wire name of this [`ToolName`] variant.

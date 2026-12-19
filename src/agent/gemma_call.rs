@@ -25,17 +25,8 @@ const CALL_END: &str = "<tool_call|>";
 /// Opens and closes a string inside a Gemma tool call.
 const STRING_MARKER: &str = "<|\"|>";
 
-/// Markers of a tool call written as text, in Gemma's and in the common
-/// `<tool_call>` syntax.
-const RAW_CALL_MARKERS: [&str; 2] = ["<|tool_call>", "<tool_call>"];
-
 /// A bare object key after `{` or `,`, with the spaces around it.
 const BARE_KEY: &str = r"([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)";
-
-/// Whether `text` holds the start of a tool call written as text.
-pub(super) fn has_raw_call_marker(text: &str) -> bool {
-    RAW_CALL_MARKERS.iter().any(|marker| text.contains(marker))
-}
 
 /// The tool name and the arguments of the first complete Gemma call in
 /// `text`; `None` when there is none, or it is cut off or does not parse.
@@ -140,13 +131,6 @@ mod tests {
         assert_eq!(parse_gemma_call(no_brace), None);
         assert_eq!(parse_gemma_call(trailing), None);
         assert_eq!(parse_gemma_call("plain answer"), None);
-    }
-
-    #[test]
-    fn call_markers_are_found_in_either_syntax() {
-        assert!(has_raw_call_marker("text <|tool_call>call:x{"));
-        assert!(has_raw_call_marker("<tool_call>{\"name\": \"x\"}"));
-        assert!(!has_raw_call_marker("The tool_call field is documented."));
     }
 
     #[test]

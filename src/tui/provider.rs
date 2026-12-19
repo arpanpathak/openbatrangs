@@ -11,11 +11,14 @@
 //! the input line shows as dots. The new table is written to the config
 //! file, and the provider is used at once.
 
+use super::UiEvent;
 use super::app::{App, PickerPurpose, ProviderChoice};
+use super::worker::refresh_models_in_background;
 use crate::cli::{Cli, ConfigFile, add_provider, names_server, save_settings};
 use crate::constants::cli::{BUILT_IN_PROVIDERS, DEFAULT_OLLAMA_URL, DEFAULT_SEARXNG_URL};
 use crate::ollama::OllamaClient;
 use std::borrow::Cow;
+use tokio::sync::mpsc;
 
 /// The step of adding a provider that the next input line answers.
 #[derive(Debug, PartialEq, Eq)]
@@ -98,19 +101,24 @@ impl App {
     }
 
     /// Act on the row `selected` of the provider picker with `choices`.
-    pub(super) async fn choose_provider(&mut self, choices: Vec<ProviderChoice>, selected: usize) {
+    pub(super) fn choose_provider(
+        &mut self,
+        choices: Vec<ProviderChoice>,
+        selected: usize,
+        tx: &mpsc::UnboundedSender<UiEvent>,
+    ) {
         let Some(choice) = choices.into_iter().nth(selected) else {
             return;
         };
 
         match choice {
             ProviderChoice::Named(name) => {
-                let outcome = self.switch_provider(&name).await;
+                let outcome = self.switch_provider(&name, tx);
                 self.report(outcome);
             }
             ProviderChoice::Add => self.open_provider_kinds(),
             ProviderChoice::LocalOllama => {
-                let outcome = self.use_local_ollama().await;
+                let outcome = self.use_local_ollama(tx);
                 self.report(outcome);
             }
             ProviderChoice::BuiltIn(name) => self.ask_provider_form(ProviderForm::Key {
@@ -139,7 +147,12 @@ impl App {
 
     /// Take `answer` as the reply to `step`: ask the next question, or after
     /// the key, add the provider and use it.
-    pub(super) async fn answer_provider_form(&mut self, step: ProviderForm, answer: String) {
+    pub(super) fn answer_provider_form(
+        &mut self,
+        step: ProviderForm,
+        answer: String,
+        tx: &mpsc::UnboundedSender<UiEvent>,
+    ) {
         match step {
             ProviderForm::Name => self.ask_provider_form(ProviderForm::Url { name: answer }),
             ProviderForm::Url { name } => self.ask_provider_form(ProviderForm::Key {
@@ -147,7 +160,7 @@ impl App {
                 url: (!answer.is_empty()).then_some(answer),
             }),
             ProviderForm::Key { name, url } => {
-                let outcome = self.add_and_switch(&name, url.as_deref(), &answer).await;
+                let outcome = self.add_and_switch(&name, url.as_deref(), &answer, tx);
                 self.report(outcome);
             }
         }
@@ -155,18 +168,19 @@ impl App {
 
     /// Write the provider `name` into the config file, then use it. An empty
     /// `key` writes no key.
-    async fn add_and_switch(
+    fn add_and_switch(
         &mut self,
         name: &str,
         url: Option<&str>,
         key: &str,
+        tx: &mpsc::UnboundedSender<UiEvent>,
     ) -> anyhow::Result<()> {
         let key = (!key.is_empty()).then_some(key);
         add_provider(&self.config_path, name, url, key)?;
 
         self.notice(format!("✅ Added {name} to {}", self.config_path.display()));
 
-        self.switch_provider(name).await
+        self.switch_provider(name, tx)
     }
 
     /// Show the error of a failed provider action in the transcript.
@@ -179,7 +193,11 @@ impl App {
     /// Use the provider `name` from the config file for every later task and
     /// command, with its key and its thinking and temperature settings. The
     /// model is chosen again for the new server.
-    pub(super) async fn switch_provider(&mut self, name: &str) -> anyhow::Result<()> {
+    pub(super) fn switch_provider(
+        &mut self,
+        name: &str,
+        tx: &mpsc::UnboundedSender<UiEvent>,
+    ) -> anyhow::Result<()> {
         let mut config = ConfigFile::load(&self.config_path)?;
         let file_search_url = config.search_engine_url.take();
         let provider_keys: Vec<(String, String)> = config
@@ -212,31 +230,31 @@ impl App {
 
         self.provider = Some(name.to_string());
         self.notice(format!("✅ Provider {name} ({})", client.base_url));
-        self.use_client(client).await;
+        self.use_client(client, tx);
 
         Ok(())
     }
 
     /// Use the local Ollama for every later task and command, without
     /// writing the config file.
-    async fn use_local_ollama(&mut self) -> anyhow::Result<()> {
+    fn use_local_ollama(&mut self, tx: &mpsc::UnboundedSender<UiEvent>) -> anyhow::Result<()> {
         let client = OllamaClient::new(DEFAULT_OLLAMA_URL)?;
 
         self.provider = None;
         self.notice(format!("✅ Local Ollama ({DEFAULT_OLLAMA_URL})"));
-        self.use_client(client).await;
+        self.use_client(client, tx);
 
         Ok(())
     }
 
     /// Make `client` the client of later tasks and commands, and choose the
-    /// model again from its server.
-    async fn use_client(&mut self, client: OllamaClient) {
+    /// model again from its server without blocking the UI.
+    fn use_client(&mut self, client: OllamaClient, tx: &mpsc::UnboundedSender<UiEvent>) {
         self.model = None;
         self.model_info = None;
         self.server_url = client.base_url.clone();
         self.watch_server(&client);
-        self.refresh_model_info(&client).await;
+        refresh_models_in_background(client.clone(), tx.clone());
         self.switched_client = Some(client);
     }
 
@@ -409,7 +427,6 @@ mod tests {
             "[home-gpu]\nurl = \"{server_url}\"\napi_key = \"secret\""
         )));
         assert_eq!(app.provider.as_deref(), Some("home-gpu"));
-        assert_eq!(app.model.as_deref(), Some("served"));
         assert_eq!(
             app.switched_client.map(|client| client.base_url),
             Some(server_url)
@@ -446,7 +463,8 @@ mod tests {
         // `.invalid` never resolves, so the switch fails to list models at once.
         let mut app = app_with_config("[thor]\nurl = \"http://thor.invalid:8000/v1\"\n")?;
 
-        app.switch_provider("thor").await?;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.switch_provider("thor", &tx)?;
 
         assert!(app.server_feed.is_some());
         assert!(app.server_poller.is_some());
@@ -459,7 +477,8 @@ mod tests {
         let mut app = app_with_config(&format!("[home]\nurl = \"{server_url}\"\n"))?;
         app.server_feed = Some(crate::perf::ServerStatsFeed::default());
 
-        app.switch_provider("home").await?;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.switch_provider("home", &tx)?;
 
         assert!(app.server_feed.is_none());
         assert!(app.server_poller.is_none());
@@ -498,18 +517,18 @@ mod tests {
             name: "home-gpu".to_string(),
         };
 
-        app.answer_provider_form(url_step, String::new()).await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.answer_provider_form(url_step, String::new(), &tx);
         let key_step = app.provider_form.take();
-        app.answer_provider_form(ProviderForm::Name, "home-gpu".to_string())
-            .await;
+        app.answer_provider_form(ProviderForm::Name, "home-gpu".to_string(), &tx);
         app.answer_provider_form(
             ProviderForm::Key {
                 name: "home-gpu".to_string(),
                 url: None,
             },
             String::new(),
-        )
-        .await;
+            &tx,
+        );
 
         assert_eq!(
             key_step,
@@ -581,7 +600,8 @@ mod tests {
     async fn a_row_past_the_choices_does_nothing() -> anyhow::Result<()> {
         let mut app = app_with_config("")?;
 
-        app.choose_provider(Vec::new(), 0).await;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.choose_provider(Vec::new(), 0, &tx);
 
         assert!(app.transcript.is_empty());
         assert!(app.modal.is_none());
@@ -663,13 +683,72 @@ mod tests {
              [plain]\nurl = \"{server_url}\"\n"
         ))?;
 
-        app.switch_provider("custom").await?;
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.switch_provider("custom", &tx)?;
         assert_eq!(app.run_config.searxng_url, server_url);
         assert_eq!(app.run_config.search_key.as_deref(), Some("custom-secret"));
 
-        app.switch_provider("plain").await?;
+        app.switch_provider("plain", &tx)?;
         assert_eq!(app.run_config.searxng_url, DEFAULT_SEARXNG_URL);
         assert_eq!(app.run_config.search_key.as_deref(), Some("thor-secret"));
+        Ok(())
+    }
+    #[tokio::test]
+    async fn background_model_refresh_updates_the_selected_model() -> anyhow::Result<()> {
+        let server_url = served_model_server().await;
+        let client = OllamaClient::openai(&server_url, None, true)?;
+        let mut app = app_with_config(&format!("[box]\nurl = \"{server_url}\"\n"))?;
+        app.server_url = server_url;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        refresh_models_in_background(client.clone(), tx.clone());
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("background refresh ended"))?;
+        app.handle_event(event, &client, &tx);
+
+        assert_eq!(app.model.as_deref(), Some("served"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn background_model_refresh_ignores_an_old_server() -> anyhow::Result<()> {
+        let server_url = served_model_server().await;
+        let client = OllamaClient::openai(&server_url, None, true)?;
+        let mut app = app_with_config("[box]\nurl = \"http://other/v1\"\n")?;
+        app.server_url = "http://other/v1".to_string();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let models = client.tags().await?;
+
+        app.handle_event(
+            UiEvent::ModelsLoaded {
+                server_url,
+                is_openai: true,
+                models,
+            },
+            &client,
+            &tx,
+        );
+
+        assert_eq!(app.model, None);
+        Ok(())
+    }
+    #[tokio::test]
+    async fn switching_to_a_silent_server_does_not_block_the_ui() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        tokio::spawn(async move {
+            let _accepted = listener.accept().await;
+            std::future::pending::<()>().await;
+        });
+        let mut app = app_with_config(&format!("[silent]\nurl = \"http://{address}/v1\"\n"))?;
+        let (tx, _rx) = mpsc::unbounded_channel();
+
+        let started = std::time::Instant::now();
+        app.switch_provider("silent", &tx)?;
+
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+        assert!(app.switched_client.is_some());
         Ok(())
     }
 }

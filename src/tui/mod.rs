@@ -228,8 +228,10 @@ async fn run_app<W: Write>(
         std::env::var_os("DISPLAY").is_some(),
         std::env::var_os("SSH_CONNECTION").is_some(),
     );
-    app.refresh_model_info(client).await;
     app.offer_providers(cli);
+    if !app.is_showing_picker() {
+        app.refresh_model_info(client).await;
+    }
 
     run_loop(terminal, &mut app, events, client, update_check).await
 }

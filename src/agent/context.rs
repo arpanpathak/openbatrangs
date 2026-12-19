@@ -267,6 +267,7 @@ pub(crate) fn earlier_turns_section(turns: &[ChatMessage], num_ctx: u64) -> Stri
     let budget = max_prompt_chars(num_ctx) * EARLIER_TURNS_BUDGET_PERCENT / 100;
     let lines: Vec<String> = turns
         .iter()
+        .filter(|turn| !is_poisoned_assistant_turn(turn))
         .map(|turn| earlier_turn_line(turn, budget))
         .collect();
     let first_kept = first_line_that_fits(&lines, budget);
@@ -275,6 +276,12 @@ pub(crate) fn earlier_turns_section(turns: &[ChatMessage], num_ctx: u64) -> Stri
         "\n\n{EARLIER_TURNS_HEADING}\n{}",
         lines[first_kept..].join("\n")
     )
+}
+
+/// Whether an earlier assistant turn leaked tool-call markup that would teach
+/// later models to imitate it.
+fn is_poisoned_assistant_turn(turn: &ChatMessage) -> bool {
+    turn.role == Role::Assistant && super::calls_grammar::has_calls_marker(&turn.content)
 }
 
 /// One earlier turn as `User: …` or `Assistant: …`, shortened to the
@@ -641,5 +648,27 @@ mod tests {
             "room is left for the reply"
         );
         assert!(context.used < context.compact_at);
+    }
+    #[test]
+    fn earlier_turns_drop_poisoned_assistant_markup() {
+        let turns = vec![
+            message(Role::User, "first".to_string()),
+            message(
+                Role::Assistant,
+                "<|open|>call tool=\"list_files\"".to_string(),
+            ),
+            message(
+                Role::Assistant,
+                "<finish><summary>old</summary></finish>".to_string(),
+            ),
+            message(Role::Assistant, "clean answer".to_string()),
+        ];
+
+        let section = earlier_turns_section(&turns, 8_192);
+
+        assert!(section.contains("User: first"));
+        assert!(section.contains("Assistant: clean answer"));
+        assert!(!section.contains("<|open|>"));
+        assert!(!section.contains("<finish"));
     }
 }
