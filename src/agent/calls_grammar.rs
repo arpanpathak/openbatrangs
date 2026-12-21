@@ -1,7 +1,6 @@
 //! # LL(1) `<calls>` tool-call grammar parser
 //!
-//! Recognizes deterministic typed tool blocks emitted by models trained on the
-//! Tigress Cub `<calls>` grammar:
+//! Recognizes deterministic typed tool blocks:
 //!
 //! ```text
 //! <calls>
@@ -20,47 +19,37 @@ use super::tool::ToolName;
 use serde_json::{Map, Number, Value};
 
 /// Opens a `<calls>` block.
-const CALLS_OPEN: &str = "<calls>";
+pub(super) const CALLS_OPEN: &str = "<calls>";
 
 /// Closes a `<calls>` block.
-const CALLS_CLOSE: &str = "</calls>";
+pub(super) const CALLS_CLOSE: &str = "</calls>";
 
-/// Whether `model` uses the LL(1) `<calls>` grammar natively instead of
-/// OpenAI `tools` JSON schemas.
-pub(super) fn uses_calls_grammar(model: &str) -> bool {
-    let lower = model.to_ascii_lowercase();
+/// A validated tool call: tool name and typed argument map.
+pub(super) type ParsedCall = (ToolName, Map<String, Value>);
 
-    lower.contains("tigress_cub") || lower.contains("tigress-cub")
-}
-
-/// Whether `text` contains a `<calls>` block marker.
+/// Whether `text` contains a `<calls>` or `</calls>` block marker.
 pub(super) fn has_calls_marker(text: &str) -> bool {
-    text.contains(CALLS_OPEN)
+    text.contains(CALLS_OPEN) || text.contains(CALLS_CLOSE)
 }
 
 /// Every valid typed tool call inside `<calls>...</calls>` blocks in `text`.
 ///
 /// Enforces the closed 11-tool [`ToolName`] terminal alphabet at parse time.
-/// Returns an empty list when no complete block is present or a block is
-/// malformed.
-pub(super) fn parse_calls_blocks(mut text: &str) -> Vec<(ToolName, Map<String, Value>)> {
+/// A malformed block yields no calls, so nested examples inside a broken block
+/// are never executed.
+pub(super) fn parse_calls_blocks(mut text: &str) -> Vec<ParsedCall> {
     let mut parsed = Vec::new();
 
     while let Some(open) = text.find(CALLS_OPEN) {
         let after_open = &text[open + CALLS_OPEN.len()..];
         let mut parser = Parser::new(after_open);
 
-        if let Some(calls) = parser.parse_block_body() {
-            parsed.extend(calls);
-            text = parser.rest;
-            continue;
-        }
-
-        let Some(close) = after_open.find(CALLS_CLOSE) else {
-            break;
+        let Some(calls) = parser.parse_block_body() else {
+            return Vec::new();
         };
 
-        text = &after_open[close + CALLS_CLOSE.len()..];
+        parsed.extend(calls);
+        text = parser.rest;
     }
 
     parsed
@@ -79,7 +68,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse one or more `name(key=value, ...);` calls until `</calls>`.
-    fn parse_block_body(&mut self) -> Option<Vec<(ToolName, Map<String, Value>)>> {
+    fn parse_block_body(&mut self) -> Option<Vec<ParsedCall>> {
         let mut calls = Vec::new();
         self.skip_ws();
 
@@ -98,7 +87,7 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse one `name(arg1=val1, arg2=val2)` invocation against [`ToolName`].
-    fn parse_call(&mut self) -> Option<(ToolName, Map<String, Value>)> {
+    fn parse_call(&mut self) -> Option<ParsedCall> {
         let name = ToolName::parse(self.parse_ident()?)?;
         self.skip_ws();
 
@@ -154,16 +143,17 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse one typed argument value: triple-quoted string, quoted string,
-    /// array, boolean, or number.
+    /// array, boolean, null, or number.
     fn parse_value(&mut self) -> Option<Value> {
         if self.rest.starts_with("\"\"\"") {
             return self.parse_triple_quoted().map(Value::String);
         }
 
         match self.peek()? {
-            '"' => self.parse_quoted().map(Value::String),
+            quote @ ('"' | '\'') => self.parse_quoted(quote).map(Value::String),
             '[' => self.parse_array().map(Value::Array),
             't' | 'f' => self.parse_bool().map(Value::Bool),
+            'n' => self.parse_null().map(|()| Value::Null),
             '-' | '0'..='9' => self.parse_number().map(Value::Number),
             _ => None,
         }
@@ -185,24 +175,24 @@ impl<'a> Parser<'a> {
         Some(trimmed.to_string())
     }
 
-    /// Parse a double-quoted string with standard backslash escapes.
-    fn parse_quoted(&mut self) -> Option<String> {
-        self.rest = self.rest.strip_prefix('"')?;
+    /// Parse a quoted string with standard backslash escapes, preserving
+    /// unknown escapes such as `\d` or `\s` in regular expressions.
+    fn parse_quoted(&mut self, quote: char) -> Option<String> {
+        self.rest = self.rest.strip_prefix(quote)?;
         let mut out = String::new();
         let mut chars = self.rest.char_indices();
 
         while let Some((idx, ch)) = chars.next() {
-            match ch {
-                '"' => {
-                    self.rest = &self.rest[idx + 1..];
-                    return Some(out);
-                }
-                '\\' => {
-                    let (_, escaped) = chars.next()?;
-                    out.push(unescape(escaped));
-                }
-                other => out.push(other),
+            if ch == quote {
+                self.rest = &self.rest[idx + ch.len_utf8()..];
+                return Some(out);
             }
+            if ch == '\\' {
+                let (_, escaped) = chars.next()?;
+                push_unescaped(&mut out, escaped);
+                continue;
+            }
+            out.push(ch);
         }
 
         None
@@ -242,18 +232,33 @@ impl<'a> Parser<'a> {
     /// Parse `true` or `false`.
     fn parse_bool(&mut self) -> Option<bool> {
         for (keyword, val) in [("true", true), ("false", false)] {
-            if let Some(after) = self.rest.strip_prefix(keyword)
-                && !after
-                    .chars()
-                    .next()
-                    .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-            {
-                self.rest = after;
+            if self.eat_keyword(keyword) {
                 return Some(val);
             }
         }
 
         None
+    }
+
+    /// Parse the `null` literal.
+    fn parse_null(&mut self) -> Option<()> {
+        self.eat_keyword("null").then_some(())
+    }
+
+    /// Consume `keyword` only when not immediately followed by an identifier character.
+    fn eat_keyword(&mut self, keyword: &str) -> bool {
+        let Some(after) = self.rest.strip_prefix(keyword) else {
+            return false;
+        };
+        if after
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            return false;
+        }
+        self.rest = after;
+        true
     }
 
     /// Parse an integer or floating-point number.
@@ -316,13 +321,18 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Decode one backslash-escaped character inside a quoted string.
-fn unescape(ch: char) -> char {
+/// Append one backslash-escaped character inside a quoted string, preserving
+/// regex escapes such as `\d` and `\s`.
+fn push_unescaped(out: &mut String, ch: char) {
     match ch {
-        'n' => '\n',
-        'r' => '\r',
-        't' => '\t',
-        other => other,
+        'n' => out.push('\n'),
+        'r' => out.push('\r'),
+        't' => out.push('\t'),
+        '"' | '\'' | '\\' => out.push(ch),
+        other => {
+            out.push('\\');
+            out.push(other);
+        }
     }
 }
 
@@ -340,12 +350,14 @@ fn main() {
     println!("hello \"world\"");
 }""");
 ask_user(question="Pick one:\nA\tB\r", options=["db", "codec"], multiple=true, ratio=0.5, neg=-2, empty=[]);
+grep_files(pattern="\d+\s+items", path='src');
+read_file(path="b.rs", offset=null);
 list_files();
 </calls>"#;
 
         let calls = parse_calls_blocks(text);
 
-        assert_eq!(calls.len(), 4);
+        assert_eq!(calls.len(), 6);
         assert_eq!(calls[0].0, ToolName::ReadFile);
         assert_eq!(calls[0].1["path"], json!("src/main.rs"));
         assert_eq!(calls[0].1["offset"], json!(1));
@@ -360,8 +372,13 @@ list_files();
         assert_eq!(calls[2].1["ratio"], json!(0.5));
         assert_eq!(calls[2].1["neg"], json!(-2));
         assert_eq!(calls[2].1["empty"], json!([]));
-        assert_eq!(calls[3].0, ToolName::ListFiles);
-        assert!(calls[3].1.is_empty());
+        assert_eq!(calls[3].0, ToolName::GrepFiles);
+        assert_eq!(calls[3].1["pattern"], json!(r"\d+\s+items"));
+        assert_eq!(calls[3].1["path"], json!("src"));
+        assert_eq!(calls[4].0, ToolName::ReadFile);
+        assert_eq!(calls[4].1["offset"], Value::Null);
+        assert_eq!(calls[5].0, ToolName::ListFiles);
+        assert!(calls[5].1.is_empty());
     }
 
     #[test]
@@ -383,6 +400,7 @@ list_files();
             "<calls>read_file(path=\"unclosed)</calls>",
             "<calls>read_file(options=[1 2])</calls>",
             "<calls>read_file(flag=tru)</calls>",
+            "<calls>read_file(offset=nullable)</calls>",
             "<calls>123bad()</calls>",
             "<calls>rm_rf(path=\"/\");</calls>",
         ] {
@@ -391,18 +409,11 @@ list_files();
     }
 
     #[test]
-    fn detects_calls_marker_in_raw_text() {
+    fn detects_calls_marker_without_false_positives() {
         assert!(has_calls_marker("<calls>list_files();"));
+        assert!(has_calls_marker("list_files();</calls>"));
         assert!(!has_calls_marker("plain answer without tags"));
-    }
-
-    #[test]
-    fn selects_calls_grammar_for_tigress_cub_models() {
-        assert!(uses_calls_grammar("tigress_cub"));
-        assert!(uses_calls_grammar("tigress_cub-fp8"));
-        assert!(uses_calls_grammar("arpanpathak/tigress-cub"));
-        assert!(!uses_calls_grammar("gemma4:26b"));
-        assert!(!uses_calls_grammar("deepseek-chat"));
+        assert!(!has_calls_marker("Call read_file(path) in docs."));
     }
 
     #[test]
@@ -425,5 +436,19 @@ edit_file(path="parser.rs", old_string="</calls>", new_string="</calls>",);
         assert_eq!(calls[1].0, ToolName::EditFile);
         assert_eq!(calls[1].1["old_string"], json!("</calls>"));
         assert!(parse_calls_blocks("<calls>edit_file(replace_all=true_flag)</calls>").is_empty());
+    }
+
+    #[test]
+    fn malformed_block_does_not_execute_nested_example_calls() {
+        let broken = concat!(
+            "<calls>\n",
+            "write_file(path=\"a.rs\", content=\"let x = r#\"\n",
+            "<calls>\nread_file(path=\"b.rs\");\n</calls>\n",
+            "\"#;\");\n",
+            "</calls>",
+        );
+
+        assert!(parse_calls_blocks(broken).is_empty());
+        assert!(has_calls_marker(broken));
     }
 }

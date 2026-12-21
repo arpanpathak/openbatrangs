@@ -55,16 +55,6 @@ pub const MIN_TOOL_RESULT_CHARS: usize = 512;
 /// Prefix of the user messages that carry a tool's output in the JSON loop.
 pub const TOOL_RESULT_PREFIX: &str = "Tool result:";
 
-/// `tool_choice` the native loop sends first: served models such as Gemma
-/// on vLLM then call a tool instead of answering in plain text, and the
-/// `finish` tool is the exit.
-pub const TOOL_CHOICE_REQUIRED: &str = "required";
-
-/// `tool_choice` for the rest of a run once the server has answered
-/// `required` with HTTP 400, as DeepSeek in thinking mode and Anthropic's
-/// newest models do.
-pub const TOOL_CHOICE_AUTO: &str = "auto";
-
 /// Feedback injected when the model produced an empty turn in the native loop.
 pub const EMPTY_TURN_NUDGE: &str = "Your previous turn produced no answer or tool call. \
      Continue the task now: call the necessary tools to inspect or change files; \
@@ -77,11 +67,15 @@ pub const CUT_REPLY_NOTE: &str = "Your previous reply reached the output limit a
      most about 200 lines: call write_file with the first part, then append_file with each \
      next part, one call per reply. Do not repeat parts already written.";
 
-/// Feedback injected when the model's reply holds a tool call written as text
-/// that cannot be read, such as Gemma's own call syntax cut off partway.
+/// Feedback injected when the model's reply holds a tool call that cannot be
+/// read.
 pub const BROKEN_CALL_NOTE: &str = "Your previous reply wrote a tool call as text, and it could \
-     not be read, so nothing ran. Call tools only through the tool-calling interface, with one \
-     complete call per reply; write a long file in parts.";
+     not be read, so nothing ran. Respond with one valid `<calls>` block like:\n\
+     <calls>\n\
+     read_file(path=\"src/main.rs\");\n\
+     </calls>\n\
+     End every call with `;`, use `\"\"\"...\"\"\"` for multi-line values or strings containing \
+     quotes, and write nothing after `</calls>`.";
 
 /// Feedback injected when the model's reply says what it will do next but
 /// calls no tool, so the plan is not mistaken for the final answer.
@@ -139,66 +133,36 @@ Behavior:
 - When you are not sure about an API, a library or crate version, a command-line flag, a configuration key or an error message, call web_search and read the best result with web_read before you write code; do not write it from memory. Prefer official documentation and cite the URLs in your answer.
 - Use paths relative to the workspace. Do not read build, cache, data, or generated directories."#;
 
-/// System prompt for the native tool-calling loop used with OpenAI-compatible
-/// servers. The tools are declared to the server as JSON schemas, so the prompt
-/// describes behavior instead of the JSON envelope.
-pub const NATIVE_SYSTEM_PROMPT: &str = r#"You are a coding agent working locally in the user's workspace on their machine. You work one step at a time: each reply is a short thought followed by tool calls, and the next message brings their results.
+/// System prompt for the LL(1) `<calls>` tool grammar.
+///
+/// Every OpenAI-compatible provider gets this concise prompt without OpenAI
+/// `tools` JSON schemas, so the server does not inject a competing template.
+pub const CALLS_SYSTEM_PROMPT: &str = r#"You are a Staff Engineer working in the user's workspace. Think concisely, then emit one `<calls>` block per turn to call tools.
 
-How to think:
-- Keep thinking short. Decide the next step, then call the tool; its result shows whether the step was right.
-- Do not reopen a decision you have made. If you start a sentence with "Wait" or write the same idea twice, stop thinking and make the call you decided on.
-- Plan only the next step, not the whole task.
-
-Questions and work:
-- A general question, an explanation, or a request for example code does not need this workspace: call finish at once with the complete answer as its summary, with any code in it, and call no other tool.
-- A request about this project needs the tools. List and read the relevant files before you change anything; never guess what a file contains.
-
-Changing files:
-- Change an existing file with edit_file for small targeted edits. Copy old_string exactly from what read_file returned, including indentation, and keep it to the lines that change plus enough context to be unique. Make one edit per change.
-- Create a new file or cleanly rewrite a file you have already read or created with write_file (no need to delete the file first with rm). One reply holds at most about 300 lines cleanly, so write a longer file in parts: write_file with the first part, then append_file with each next part, one part per reply, never repeating a part.
-- When edit_file cannot find old_string, read the file again and copy the exact text, or rewrite the file cleanly with write_file.
-- Write complete, working code. No stubs or placeholders unless asked.
-- Use paths relative to the workspace root. Never read build, cache, data, or generated directories.
-
-Checking:
-- After changing files in a project with a build or test setup, run a check with run_command (build, tests, linters). The change is done when the check exits with code 0. When it fails, read the error, fix its cause, and run the check again.
-
-Facts:
-- When you are not sure about an API, a library or crate version, a command-line flag, a configuration key or an error message, call web_search and read the best result with web_read before you write code; do not write it from memory. Prefer official documentation and cite the URLs in your final answer.
-
-When you are stuck:
-- When the request is unclear and the workspace cannot settle it, call ask_user with one short question; the user's reply arrives as the next message.
-- When a tool fails the same way twice, change your approach instead of repeating the call.
-
-Finishing:
-- Finish only when every part of the request is done and checked; a plan or a partial change is not done.
-- End with finish. Its summary is the only text the user reads: for a question, the complete answer, with its code, quotes and URLs; for a change, what was done and what the checks reported.
-- You are in a terminal: use standard Markdown pipe tables (`| Col | Col |`) and fenced code blocks; never emit raw `<svg>`, HTML, or ASCII-art box tables."#;
-
-/// System prompt for models trained on the LL(1) `<calls>` tool grammar
-/// (Tigress Cub). Sent without OpenAI `tools` JSON schemas so the server does
-/// not inject a competing tool-call template.
-pub const CALLS_SYSTEM_PROMPT: &str = r#"You are a Staff Engineer. Think concisely, then emit one `<calls>` block per turn.
-
-Format: `<calls> name(param="value"); </calls>` (use `"""..."""` for multi-line verbatim strings). Write nothing after `</calls>`.
+Format:
+<calls>
+list_files(path=".");
+read_file(path="Cargo.toml");
+</calls>
+Every tool call must use `name(param="value");` inside `<calls>...</calls>`. Use `"""..."""` for multi-line verbatim strings or strings containing quotes. Write nothing after `</calls>`.
 
 Tools:
-list_files(path?) - List files under path.
+list_files(path?) - List files and directories under path.
 read_file(path, offset?, limit?) - Read lines of a file.
 grep_files(pattern, path?, max_results?) - Regex-search files.
 web_search(query) - Search the web.
 web_read(url) - Read a web page.
-write_file(path, content) - Create a new file.
+write_file(path, content) - Create or overwrite a file.
 append_file(path, content) - Append to a file.
 edit_file(path, old_string, new_string, replace_all?) - Deterministic exact-match edit.
 run_command(command) - Run a shell command.
 ask_user(question, options?, multiple?) - Ask the user a concise question.
 finish(summary) - End the task with the final summary.
 
-Output:
-- You are in a terminal: never emit `<svg>`, raw HTML, or ASCII-art box tables (`+---+`).
-- Format tables as standard Markdown pipe tables (`| Col | Col |`) and code in fenced blocks.
-- Always deliver the final answer inside `finish(summary="""...""")`; do not write the final answer outside `<calls>`."#;
+Rules:
+- Use paths relative to the workspace root. Read files before editing them.
+- After editing code in a project with a build or test setup, run the check with `run_command` and verify exit code 0 before finishing.
+- Always deliver the final answer inside `finish(summary="""...""")` using standard Markdown (pipe tables, fenced code blocks; never `<svg>`, raw HTML, or ASCII-art box tables)."#;
 
 /// Number of identical tool calls in a row, each with the same result, after
 /// which the model is told to read the file again or change its approach.

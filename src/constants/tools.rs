@@ -50,7 +50,11 @@ pub const SKIPPED_ROOT_DIRS: &[&str] = &[
 ];
 
 /// Default depth for `list_files` tool calls made by the agent.
-pub const DEFAULT_LIST_DEPTH: usize = 2;
+///
+/// Deep enough that `list_files("src")` reaches modules nested two levels
+/// below the directory asked for (for example `src/tools/parser/mod.rs`),
+/// while the listing cap and output cap still keep the result bounded.
+pub const DEFAULT_LIST_DEPTH: usize = 3;
 
 /// Depth used by `grep_files` when scanning the workspace.
 pub const GREP_MAX_DEPTH: usize = 12;

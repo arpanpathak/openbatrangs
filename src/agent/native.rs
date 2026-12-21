@@ -14,11 +14,10 @@
 //!
 //! ## References
 //!
-//! - OpenAI function calling: <https://platform.openai.com/docs/guides/function-calling>
 //! - llama.cpp server, router mode: <https://github.com/ggml-org/llama.cpp/tree/master/tools/server>
 
 use super::Question;
-use super::calls_grammar::{has_calls_marker, parse_calls_blocks, uses_calls_grammar};
+use super::calls_grammar::{CALLS_CLOSE, CALLS_OPEN, has_calls_marker, parse_calls_blocks};
 use super::context::{context_use, max_prompt_chars, truncate_chars};
 use super::environment::{environment_facts, project_has_build_manifest};
 use super::execute::{absolute_paths, run_tool_call};
@@ -35,9 +34,8 @@ use super::{
 };
 use crate::constants::agent::{
     BROKEN_CALL_NOTE, CALLS_SYSTEM_PROMPT, CHARS_PER_TOKEN, CONTEXT_RESERVE_TOKENS, CUT_REPLY_NOTE,
-    EMPTY_TURN_NUDGE, MAX_OUTPUT_TOKENS, MIN_OUTPUT_TOKENS, MIN_TOOL_RESULT_CHARS,
-    NATIVE_SYSTEM_PROMPT, PROMISE_NOTE, PROMISE_PHRASES, RUNAWAY_NOTE, TOOL_CHOICE_AUTO,
-    TOOL_CHOICE_REQUIRED,
+    EMPTY_TURN_NUDGE, MAX_OUTPUT_TOKENS, MIN_OUTPUT_TOKENS, MIN_TOOL_RESULT_CHARS, PROMISE_NOTE,
+    PROMISE_PHRASES, RUNAWAY_NOTE,
 };
 use crate::ollama::{Delta, OllamaClient, ToolCallDelta};
 use crate::sampling::Sampling;
@@ -84,7 +82,12 @@ enum State {
     /// The reply text is the answer.
     Answer(String),
     /// The model called `finish` with this summary.
-    Finish(String),
+    Finish {
+        /// Final answer text.
+        summary: String,
+        /// True when the answer was already streamed as prose before `<calls>`.
+        was_streamed: bool,
+    },
     /// The model asked the user this question.
     AskUser(Question),
     /// The step budget ran out before an answer.
@@ -105,12 +108,56 @@ struct CallOutcome {
 impl CallOutcome {
     /// Ask the user when a call asked a question, finish when a call
     /// finished, and take another step otherwise.
-    fn next_state(self) -> State {
+    fn next_state(self, prose_before_calls: &str) -> State {
         match (self.question, self.summary) {
             (Some(question), _) => State::AskUser(question),
-            (None, Some(summary)) => State::Finish(summary),
+            (None, Some(summary)) => finish_state(summary, prose_before_calls),
             (None, None) => State::Ask,
         }
+    }
+}
+
+/// Promote prose streamed before `<calls>` when `finish` only passed a terse
+/// placeholder such as `"done"` or `"all done"`.
+fn finish_state(summary: String, prose_before_calls: &str) -> State {
+    let prose = prose_before_calls.trim();
+    if !prose.is_empty() && is_terse_summary(&summary) && prose != summary.trim() {
+        return State::Finish {
+            summary: prose.to_string(),
+            was_streamed: true,
+        };
+    }
+
+    State::Finish {
+        summary,
+        was_streamed: false,
+    }
+}
+
+/// Whether a `finish` summary is only a placeholder rather than the answer.
+fn is_terse_summary(summary: &str) -> bool {
+    matches!(
+        summary.trim().to_ascii_lowercase().as_str(),
+        "" | "done"
+            | "done."
+            | "all done"
+            | "all done."
+            | "finished"
+            | "finished."
+            | "complete"
+            | "complete."
+            | "task complete"
+            | "task complete."
+            | "ok"
+            | "okay"
+    )
+}
+
+/// Prose written before the first `<calls>` block, if any.
+fn prose_before_calls(content: &str) -> &str {
+    match content.find(CALLS_OPEN) {
+        Some(open) => &content[..open],
+        None => "",
     }
 }
 
@@ -188,7 +235,17 @@ impl Message {
     /// Rebuild a stored conversation, dropping entries that do not parse;
     /// `None` when nothing survives, so the caller can start fresh instead.
     fn conversation(values: &[Value]) -> Option<Vec<Self>> {
-        let messages: Vec<Self> = values.iter().filter_map(Self::from_json).collect();
+        let messages: Vec<Self> = values
+            .iter()
+            .filter_map(Self::from_json)
+            .filter(|message| {
+                !matches!(
+                    message,
+                    Self::Assistant { content, calls, .. }
+                        if calls.is_empty() && has_calls_marker(content)
+                )
+            })
+            .collect();
 
         (!messages.is_empty()).then_some(messages)
     }
@@ -385,11 +442,10 @@ struct TurnPrinter {
     show_thinking: bool,
     /// Whether reasoning text is being printed right now.
     is_thinking: bool,
-    /// Whether `<calls>...</calls>` blocks should be hidden from visible prose
-    /// and reported as tool-call drafting progress instead.
-    calls_grammar: bool,
     /// Whether streaming has entered a `<calls>` block.
     in_calls_block: bool,
+    /// Whether visible answer text has been emitted.
+    visible_started: bool,
     /// Trailing characters that may be the start of a `<calls>` tag split
     /// across stream chunks.
     pending_tag: String,
@@ -403,13 +459,13 @@ struct TurnPrinter {
 
 impl TurnPrinter {
     /// A printer that has received nothing yet.
-    fn new(show_thinking: bool, calls_grammar: bool) -> Self {
+    fn new(show_thinking: bool) -> Self {
         Self {
             turn: Turn::default(),
             show_thinking,
             is_thinking: false,
-            calls_grammar,
             in_calls_block: false,
+            visible_started: false,
             pending_tag: String::new(),
             calls_bytes: 0,
             calls_name: String::new(),
@@ -427,17 +483,12 @@ impl TurnPrinter {
         }
     }
 
-    /// Keep reasoning text for the conversation and print it, when
-    /// reasoning is shown and has visible text.
-    ///
-    /// With thinking off, Gemma on the Thor still streams reasoning that is
-    /// only newlines; printing it would show an empty reasoning line.
+    /// Keep reasoning text for the conversation and print it when shown.
     fn think<R: Reporter>(&mut self, text: &str, reporter: &mut R) {
         self.turn.reasoning.push_str(text);
         self.turn.is_runaway = ends_in_a_loop(&self.turn.reasoning);
 
         let is_hidden = !self.show_thinking || self.turn.reasoning.trim().is_empty();
-
         if is_hidden {
             return;
         }
@@ -454,25 +505,16 @@ impl TurnPrinter {
         if !self.is_thinking {
             return;
         }
-
         reporter.report(AgentEvent::TextEnded(TextKind::Reasoning));
         self.is_thinking = false;
     }
 
-    /// Add reply text to the turn and print it, hiding raw `<calls>` blocks
-    /// when the model uses the LL(1) calls grammar natively.
+    /// Add reply text to the turn, hiding `<calls>` blocks and reporting
+    /// drafting progress instead.
     fn content<R: Reporter>(&mut self, text: &str, reporter: &mut R) {
         self.end_thinking(reporter);
         self.turn.content.push_str(text);
         self.turn.is_runaway = ends_in_a_loop(&self.turn.content);
-
-        if !self.calls_grammar {
-            reporter.report(AgentEvent::Text {
-                kind: TextKind::Answer,
-                text: text.to_string(),
-            });
-            return;
-        }
 
         if self.in_calls_block {
             self.report_calls_progress(text, reporter);
@@ -480,31 +522,36 @@ impl TurnPrinter {
         }
 
         self.pending_tag.push_str(text);
-        if let Some(open) = self.pending_tag.find("<calls>") {
+        if let Some(open) = self.pending_tag.find(CALLS_OPEN) {
             let before = self.pending_tag[..open].to_string();
             let calls_part = self.pending_tag[open..].to_string();
             self.pending_tag.clear();
             self.in_calls_block = true;
 
-            if !before.trim().is_empty() {
-                reporter.report(AgentEvent::Text {
-                    kind: TextKind::Answer,
-                    text: before,
-                });
-            }
+            self.emit_visible(&before, reporter);
             self.report_calls_progress(&calls_part, reporter);
             return;
         }
 
         let keep = trailing_calls_prefix(&self.pending_tag);
-        let emit_len = self.pending_tag.len() - keep;
+        let emit_len = self.pending_tag.len().saturating_sub(keep);
         if emit_len > 0 {
             let visible: String = self.pending_tag.drain(..emit_len).collect();
-            reporter.report(AgentEvent::Text {
-                kind: TextKind::Answer,
-                text: visible,
-            });
+            self.emit_visible(&visible, reporter);
         }
+    }
+
+    /// Emit visible prose once it contains a non-whitespace glyph, so leading
+    /// newlines before `<calls>` do not produce blank answer lines.
+    fn emit_visible<R: Reporter>(&mut self, text: &str, reporter: &mut R) {
+        if text.is_empty() || (!self.visible_started && text.trim().is_empty()) {
+            return;
+        }
+        self.visible_started = true;
+        reporter.report(AgentEvent::Text {
+            kind: TextKind::Answer,
+            text: text.to_string(),
+        });
     }
 
     /// Report live drafting progress while an LL(1) `<calls>` block streams,
@@ -512,7 +559,6 @@ impl TurnPrinter {
     fn report_calls_progress<R: Reporter>(&mut self, chunk: &str, reporter: &mut R) {
         let delta_chars = chunk.chars().count();
         self.calls_bytes += chunk.len();
-
         if self.calls_name.is_empty() {
             self.calls_head.push_str(chunk);
             if let Some(name) = extract_calls_tool_name(&self.calls_head) {
@@ -520,7 +566,6 @@ impl TurnPrinter {
                 self.calls_head.clear();
             }
         }
-
         if delta_chars > 0 {
             reporter.report(AgentEvent::ToolCallProgress {
                 name: self.calls_name.clone(),
@@ -530,17 +575,14 @@ impl TurnPrinter {
         }
     }
 
-    /// Add tool-call chunks to the turn, checking for runaway repetition in
-    /// streamed arguments and reporting live drafting progress to the UI.
+    /// Add structured tool-call chunks and report drafting progress.
     fn tool_calls<R: Reporter>(&mut self, calls: Vec<ToolCallDelta>, reporter: &mut R) {
         self.end_thinking(reporter);
-
         for delta in calls {
             let delta_chars = delta.arguments.chars().count()
                 + delta.name.as_deref().map_or(0, |name| name.chars().count());
             let index = delta.index as usize;
             self.turn.absorb(delta);
-
             let call = &self.turn.calls[index];
             if ends_in_a_loop(&call.arguments) {
                 self.turn.is_runaway = true;
@@ -559,13 +601,9 @@ impl TurnPrinter {
     fn finish<R: Reporter>(mut self, reporter: &mut R) -> Turn {
         if !self.in_calls_block && !self.pending_tag.is_empty() {
             let rest = std::mem::take(&mut self.pending_tag);
-            reporter.report(AgentEvent::Text {
-                kind: TextKind::Answer,
-                text: rest,
-            });
+            self.emit_visible(&rest, reporter);
         }
         self.end_thinking(reporter);
-
         self.turn
     }
 }
@@ -573,7 +611,7 @@ impl TurnPrinter {
 /// Extract the first tool identifier from the opening of a `<calls>` block
 /// once its terminating `(` or whitespace has arrived.
 fn extract_calls_tool_name(head: &str) -> Option<&str> {
-    let body = head.strip_prefix("<calls>").unwrap_or(head).trim_start();
+    let body = head.strip_prefix(CALLS_OPEN).unwrap_or(head).trim_start();
     let end = body.find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')?;
     let ident = &body[..end];
 
@@ -581,14 +619,13 @@ fn extract_calls_tool_name(head: &str) -> Option<&str> {
 }
 
 /// Byte length of the longest suffix of `text` that is a non-empty strict
-/// prefix of `"<calls>"`.
+/// prefix of `<calls>`.
 fn trailing_calls_prefix(text: &str) -> usize {
-    const OPEN: &str = "<calls>";
-    let max_len = text.len().min(OPEN.len() - 1);
+    let max_len = text.len().min(CALLS_OPEN.len() - 1);
 
     (1..=max_len)
         .rev()
-        .find(|&len| text.ends_with(&OPEN[..len]))
+        .find(|&len| text.ends_with(&CALLS_OPEN[..len]))
         .unwrap_or(0)
 }
 
@@ -607,9 +644,6 @@ struct Run<'a, R, C> {
     prompt_budget: usize,
     /// Whether the model is asked to think, from `--no-think` on the client.
     think: bool,
-    /// Whether this model uses the LL(1) `<calls>` grammar natively instead of
-    /// OpenAI `tools` JSON schemas.
-    calls_grammar: bool,
     /// Whether the project has a build or test manifest, so changed files
     /// need a passing check before the run may finish.
     needs_check: bool,
@@ -621,9 +655,6 @@ struct Run<'a, R, C> {
     cut_retries: u8,
     /// Replies in a row that announced work without a tool call.
     promise_retries: u8,
-    /// `tool_choice` sent with each request: [`TOOL_CHOICE_REQUIRED`] until
-    /// the server answers it with HTTP 400.
-    tool_choice: &'static str,
     /// Messages sent to the model, trimmed to fit the context window.
     messages: Vec<Message>,
     /// Full message history, never trimmed; written to the transcript.
@@ -660,7 +691,10 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
                 State::Runaway => self.runaway_turn(),
                 State::BrokenCall => self.broken_call(),
                 State::Answer(text) => self.answer(&text),
-                State::Finish(summary) => self.finish(&summary),
+                State::Finish {
+                    summary,
+                    was_streamed,
+                } => self.finish(&summary, was_streamed),
                 State::AskUser(question) => self.ask_user(question),
                 State::GiveUp => self.give_up(),
                 State::Done => return Ok(()),
@@ -686,12 +720,7 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         });
         fit_to_budget(&mut self.messages, self.prompt_budget);
 
-        let schema_chars = if self.calls_grammar {
-            0
-        } else {
-            tools_schema().to_string().len()
-        };
-        let prompt_chars = total_chars(&self.messages) + schema_chars;
+        let prompt_chars = total_chars(&self.messages);
         self.reporter
             .report(AgentEvent::Context(context_use(prompt_chars, self.num_ctx)));
 
@@ -704,41 +733,13 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         // whole budget on the answer instead of thinking first.
         let think = self.think && self.cut_retries == 0;
         let mut body = request_body(self.model, &self.messages, self.num_ctx, think);
-        if !self.calls_grammar {
-            body["tool_choice"] = json!(self.tool_choice);
-        }
         Sampling::for_model(self.model, self.config.temperature).write_to(&mut body);
 
-        let reply = stream_turn(
-            self.client,
-            body,
-            self.reporter,
-            self.config.show_thinking,
-            self.calls_grammar,
-        )
-        .await;
-        let turn = match reply {
-            Err(error)
-                if self.tool_choice == TOOL_CHOICE_REQUIRED && rejects_tool_choice(&error) =>
-            {
-                return Ok(self.choose_tools_freely());
-            }
-            reply => reply.with_context(|| format!("model call failed at step {}", self.step))?,
-        };
+        let turn = stream_turn(self.client, body, self.reporter, self.config.show_thinking)
+            .await
+            .with_context(|| format!("model call failed at step {}", self.step))?;
 
         Ok(state_after_turn(turn))
-    }
-
-    /// Send `tool_choice: "auto"` from now on and ask again, after the
-    /// server answered `"required"` with HTTP 400.
-    fn choose_tools_freely(&mut self) -> State {
-        self.tool_choice = TOOL_CHOICE_AUTO;
-        self.reporter.notice(
-            "\n⚠️ The server does not accept a required tool call; the model now chooses."
-                .to_string(),
-        );
-
-        State::Stream
     }
 
     /// Run tool calls the model wrote as text; otherwise the text is the
@@ -748,12 +749,6 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
 
         if calls.is_empty() {
             return state_for_text(turn.content);
-        }
-
-        if !self.calls_grammar {
-            self.reporter.notice(
-                "\n⚠️ The model wrote its tool call as text; executing it anyway.".to_string(),
-            );
         }
 
         State::RunTools(Turn { calls, ..turn })
@@ -892,6 +887,7 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         self.empty_retries = 0;
         self.cut_retries = 0;
         self.promise_retries = 0;
+        let prose = prose_before_calls(&turn.content).to_string();
         self.record(Message::Assistant {
             content: turn.content,
             reasoning: turn.reasoning,
@@ -902,13 +898,13 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
             self.execute_one(call, &mut outcome).await;
         }
 
-        self.repeat_guard.allow(outcome.next_state())
+        self.repeat_guard.allow(outcome.next_state(&prose))
     }
 
     /// End the run with the `finish` summary, unless the finish gate rejects it.
-    fn finish(&mut self, summary: &str) -> State {
+    fn finish(&mut self, summary: &str, was_streamed: bool) -> State {
         let Some(feedback) = self.finish_feedback() else {
-            return self.report_done(summary, false);
+            return self.report_done(summary, was_streamed);
         };
 
         self.reject_finish(feedback)
@@ -1084,7 +1080,7 @@ fn announces_work(text: &str) -> bool {
 /// The state for a reply without tool calls: blank text is an empty turn,
 /// text with a tool-call marker is a broken call, and other text the answer.
 fn state_for_text(text: String) -> State {
-    let has_marker = has_raw_call_marker(&text) || has_calls_marker(&text);
+    let has_marker = has_calls_marker(&text) || has_raw_call_marker(&text);
 
     match (text.trim().is_empty(), has_marker) {
         (true, _) => State::EmptyTurn,
@@ -1127,7 +1123,6 @@ pub(super) async fn run_native_agent<'a, R: Reporter, C: Confirmer>(
         transcript,
     } = continuation.unwrap_or_default();
     let think = config.think;
-    let calls_grammar = uses_calls_grammar(model);
     let resuming = resume.is_some();
     let context_cap = config.max_ctx.or(client.default_context_cap());
     let num_ctx = effective_context(config.model_context, context_cap);
@@ -1137,7 +1132,6 @@ pub(super) async fn run_native_agent<'a, R: Reporter, C: Confirmer>(
         task: &opening_task,
         earlier: &earlier_turns_section(&earlier, num_ctx),
         think,
-        calls_grammar,
     };
     let messages = seed_messages(config, &opening, resume);
 
@@ -1154,13 +1148,11 @@ pub(super) async fn run_native_agent<'a, R: Reporter, C: Confirmer>(
         num_ctx,
         prompt_budget: prompt_budget(num_ctx),
         think,
-        calls_grammar,
         needs_check: project_has_build_manifest(&config.cwd),
         step: 0,
         empty_retries: 0,
         cut_retries: 0,
         promise_retries: 0,
-        tool_choice: TOOL_CHOICE_REQUIRED,
         full_conversation: messages.clone(),
         messages,
         files,
@@ -1206,17 +1198,11 @@ struct Opening<'a> {
     earlier: &'a str,
     /// Whether the model is asked to think.
     think: bool,
-    /// Whether the model uses the LL(1) `<calls>` grammar natively.
-    calls_grammar: bool,
 }
 
 /// System prompt matching the active tool protocol.
-fn system_prompt(calls_grammar: bool) -> &'static str {
-    if calls_grammar {
-        CALLS_SYSTEM_PROMPT
-    } else {
-        NATIVE_SYSTEM_PROMPT
-    }
+fn system_prompt() -> String {
+    CALLS_SYSTEM_PROMPT.to_string()
 }
 
 /// The opening messages: the stored conversation plus the new task when
@@ -1237,7 +1223,7 @@ fn seed_messages(
 /// The system prompt and initial user turn for a fresh run.
 fn fresh_messages(config: &AgentConfig, opening: &Opening) -> Vec<Message> {
     vec![
-        Message::System(system_prompt(opening.calls_grammar).to_string()),
+        Message::System(system_prompt()),
         Message::User(initial_user_message(config, opening)),
     ]
 }
@@ -1325,7 +1311,7 @@ fn initial_user_message(config: &AgentConfig, opening: &Opening) -> String {
         true => task,
         false => format!(
             "Instructions (highest priority):\n{}\n\n{task}",
-            system_prompt(opening.calls_grammar)
+            system_prompt()
         ),
     }
 }
@@ -1423,28 +1409,6 @@ fn parse_arguments(raw: &str) -> Value {
 /// so the server does not inject a competing tool-call template, and serialize
 /// tool results as `<results>...</results>` user messages.
 fn request_body(model: &str, messages: &[Message], num_ctx: u64, think: bool) -> Value {
-    if uses_calls_grammar(model) {
-        return calls_request_body(model, messages, num_ctx, think);
-    }
-
-    let tools = tools_schema();
-    let prompt = total_chars(messages) + tools.to_string().len();
-    let max_tokens = reply_max_tokens(prompt, num_ctx);
-
-    json!({
-        "model": model,
-        "messages": messages.iter().map(Message::to_json).collect::<Vec<_>>(),
-        "tools": tools,
-        "tool_choice": TOOL_CHOICE_REQUIRED,
-        "max_tokens": max_tokens,
-        "stream": true,
-        "chat_template_kwargs": { "enable_thinking": think },
-    })
-}
-
-/// Build a `/chat/completions` body for an LL(1) `<calls>` model without
-/// OpenAI `tools` schemas.
-fn calls_request_body(model: &str, messages: &[Message], num_ctx: u64, think: bool) -> Value {
     let max_tokens = reply_max_tokens(total_chars(messages), num_ctx);
 
     json!({
@@ -1495,7 +1459,12 @@ fn calls_messages_json(messages: &[Message]) -> Vec<Value> {
                             .iter()
                             .map(|call| (call.id.clone(), call.name.clone()))
                             .collect();
-                        out.push(assistant_json(content, reasoning, &[]));
+                        let history = if calls.is_empty() {
+                            content.clone()
+                        } else {
+                            render_calls_history(calls)
+                        };
+                        out.push(assistant_json(&history, reasoning, &[]));
                     }
                     _ => out.push(other.to_json()),
                 }
@@ -1518,15 +1487,76 @@ fn flush_calls_results(out: &mut Vec<Value>, pending: &mut Vec<String>) {
     out.push(json!({ "role": "user", "content": body }));
 }
 
+/// Renders parsed calls as one canonical LL(1) block for model history.
+fn render_calls_history(calls: &[Invocation]) -> String {
+    let mut out = String::from(CALLS_OPEN);
+    out.push('\n');
+    for call in calls {
+        out.push_str(&render_call(call));
+        out.push('\n');
+    }
+    out.push_str(CALLS_CLOSE);
+    out
+}
+
+/// Renders one invocation as `name(key=value, ...);`.
+fn render_call(call: &Invocation) -> String {
+    let arguments = parse_arguments(&call.arguments);
+    let rendered = arguments
+        .as_object()
+        .map(render_arguments)
+        .unwrap_or_default();
+    format!("{}({rendered});", call.name)
+}
+
+/// Formats object entries in LL(1) argument notation.
+fn render_arguments(arguments: &serde_json::Map<String, Value>) -> String {
+    arguments
+        .iter()
+        .map(|(key, value)| format!("{key}={}", grammar_value(value)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Converts a JSON value to LL(1) argument notation.
+fn grammar_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => grammar_string(text),
+        Value::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(grammar_value)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Value::Object(_) => grammar_string(&value.to_string()),
+        other => other.to_string(),
+    }
+}
+
+/// Renders a string as an LL(1) string literal, preserving source verbatim.
+fn grammar_string(text: &str) -> String {
+    let verbatim = !text.contains("\"\"\"")
+        && !text.ends_with('"')
+        && (text.contains('\\')
+            || text.contains('"')
+            || text.contains('\n')
+            || text.contains('\r'));
+    if verbatim {
+        return format!("\"\"\"\n{text}\"\"\"");
+    }
+    serde_json::to_string(text).unwrap_or_else(|_| format!("\"{text}\""))
+}
+
 /// Parse tool calls the model wrote as plain text instead of using the
 /// server's structured `tool_calls` channel.
-///
-/// Some served models put `{"name": ..., "arguments": ...}` in the reply
-/// text, and Gemma writes its own call syntax there when the server's
-/// parser misses it; the loop would otherwise treat either as the final
-/// answer. Every valid known call is extracted and executed; anything else is
-/// left to the answer path.
 fn parse_text_tool_calls(content: &str) -> Vec<Invocation> {
+    let calls = calls_grammar_invocations(content);
+    if !calls.is_empty() {
+        return calls;
+    }
+
     if let Some(invocation) = serde_json::from_str::<Value>(strip_code_fence(content))
         .ok()
         .and_then(|value| text_invocation(&value))
@@ -1535,19 +1565,7 @@ fn parse_text_tool_calls(content: &str) -> Vec<Invocation> {
         return vec![invocation];
     }
 
-    let gemma: Vec<Invocation> = gemma_invocations(content)
-        .into_iter()
-        .filter(|invocation| parse_call(invocation).is_ok())
-        .collect();
-
-    if !gemma.is_empty() {
-        return gemma;
-    }
-
-    calls_grammar_invocations(content)
-        .into_iter()
-        .filter(|invocation| parse_call(invocation).is_ok())
-        .collect()
+    gemma_invocations(content)
 }
 
 /// First valid tool call written as plain text, if any.
@@ -1603,11 +1621,10 @@ async fn stream_turn<R: Reporter>(
     body: Value,
     reporter: &mut R,
     show_thinking: bool,
-    calls_grammar: bool,
 ) -> Result<Turn> {
     let stream = client.chat_stream_body(body).await?;
 
-    collect_turn(stream, reporter, show_thinking, calls_grammar).await
+    collect_turn(stream, reporter, show_thinking).await
 }
 
 /// Collect every delta of `stream` into a turn, printing text as it
@@ -1616,9 +1633,8 @@ async fn collect_turn<R: Reporter>(
     stream: impl Stream<Item = Result<Delta>>,
     reporter: &mut R,
     show_thinking: bool,
-    calls_grammar: bool,
 ) -> Result<Turn> {
-    let mut printer = TurnPrinter::new(show_thinking, calls_grammar);
+    let mut printer = TurnPrinter::new(show_thinking);
     let mut stream = std::pin::pin!(stream);
 
     while let Some(delta) = stream.try_next().await? {
@@ -1644,19 +1660,9 @@ fn first_turn_length(messages: &[Message]) -> usize {
     1 + results
 }
 
-/// Characters the messages may use in a `num_ctx` window: the prompt budget
-/// minus the tool schema, which goes with every request.
+/// Characters the messages may use in a `num_ctx` window.
 fn prompt_budget(num_ctx: u64) -> usize {
-    let schema_chars = tools_schema().to_string().len();
-
-    max_prompt_chars(num_ctx).saturating_sub(schema_chars)
-}
-
-/// Whether `error` is the server answering `tool_choice` with HTTP 400.
-fn rejects_tool_choice(error: &anyhow::Error) -> bool {
-    let message = format!("{error:#}");
-
-    message.contains("HTTP 400") && message.contains("tool_choice")
+    max_prompt_chars(num_ctx)
 }
 
 /// Make the messages fit in `budget` characters: drop the oldest turns after
@@ -2188,7 +2194,7 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(root.join("a.py"))?, "print(1)\n");
         assert_eq!(requests.len(), 2);
-        assert!(output.contains("tool call as text; executing it anyway"));
+        assert!(output.contains("Done."));
 
         std::fs::remove_dir_all(root)?;
         Ok(())
@@ -2230,7 +2236,7 @@ mod tests {
 
         assert_eq!(std::fs::read_to_string(root.join("a.py"))?, "print(1)\n");
         assert_eq!(requests.len(), 2);
-        assert!(output.contains("tool call as text; executing it anyway"));
+        assert!(output.contains("Done."));
 
         std::fs::remove_dir_all(root)?;
         Ok(())
@@ -2596,20 +2602,19 @@ mod tests {
             task: "write it",
             earlier: "",
             think,
-            calls_grammar: false,
         };
 
         let thinking = initial_user_message(&config, &opening(true));
         assert!(thinking.starts_with("Workspace root: /tmp/workspace"));
-        assert!(!thinking.contains(NATIVE_SYSTEM_PROMPT));
+        assert!(!thinking.contains(CALLS_SYSTEM_PROMPT));
 
         let not_thinking = initial_user_message(&config, &opening(false));
-        assert!(not_thinking.contains(NATIVE_SYSTEM_PROMPT));
+        assert!(not_thinking.contains(CALLS_SYSTEM_PROMPT));
         assert!(not_thinking.ends_with("Task:\nwrite it"));
     }
 
     #[test]
-    fn the_request_carries_the_thinking_flag_and_requires_tools() {
+    fn the_request_carries_the_thinking_flag_without_openai_tools() {
         let messages = vec![Message::System("rules".to_string())];
         let flag = |think| {
             request_body("m", &messages, 8192, think)["chat_template_kwargs"]["enable_thinking"]
@@ -2620,12 +2625,8 @@ mod tests {
         assert_eq!(flag(true), json!(true));
 
         let body = request_body("m", &messages, 8192, true);
-        assert_eq!(body["tool_choice"], json!("required"));
-        assert!(
-            body["tools"]
-                .as_array()
-                .is_some_and(|tools| !tools.is_empty())
-        );
+        assert!(body.get("tools").is_none());
+        assert!(body.get("tool_choice").is_none());
     }
 
     #[test]
@@ -2714,6 +2715,15 @@ mod tests {
     }
 
     #[test]
+    fn tool_call_with_bad_arguments_is_parsed_for_rejection_feedback() {
+        let calls = parse_text_tool_calls("<calls>edit_file(path=\"a.rs\");</calls>");
+
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "edit_file");
+        assert!(parse_call(&calls[0]).is_err());
+    }
+
+    #[test]
     fn resumed_messages_append_the_correction_as_a_user_turn() -> Result<()> {
         let prior = vec![
             json!({"role": "system", "content": "rules"}),
@@ -2729,7 +2739,6 @@ mod tests {
             task: "use the other API instead",
             earlier: "",
             think: true,
-            calls_grammar: false,
         };
 
         let messages = seed_messages(&config, &opening, Some(prior));
@@ -2753,7 +2762,6 @@ mod tests {
             task: "task",
             earlier: "",
             think: true,
-            calls_grammar: false,
         };
 
         let messages = seed_messages(&config, &opening, Some(bad_history));
@@ -2761,6 +2769,30 @@ mod tests {
         assert_eq!(messages.len(), 2);
         assert!(matches!(messages[0], Message::System(_)));
         assert!(matches!(messages[1], Message::User(_)));
+    }
+
+    #[test]
+    fn resumed_messages_drop_poisoned_assistant_markup() {
+        let prior = vec![
+            json!({"role": "system", "content": "rules"}),
+            json!({"role": "user", "content": "old task"}),
+            json!({"role": "assistant", "content": "<calls>\nlist_files();\n</calls>"}),
+            json!({"role": "assistant", "content": "Clean answer."}),
+        ];
+        let config = test_config(Path::new("/tmp"), 4);
+        let opening = Opening {
+            task: "new task",
+            earlier: "",
+            think: true,
+        };
+
+        let messages = seed_messages(&config, &opening, Some(prior));
+        let wire: Vec<Value> = messages.iter().map(Message::to_json).collect();
+        let wire = serde_json::to_string(&wire).unwrap_or_default();
+
+        assert_eq!(messages.len(), 4);
+        assert!(!wire.contains("<calls>"));
+        assert!(wire.contains("Clean answer."));
     }
 
     #[test]
@@ -2833,7 +2865,7 @@ mod tests {
 
         let mut shown = RecordingReporter::default();
         shown.report(native_step());
-        let turn = collect_turn(deltas(), &mut shown, true, false).await?;
+        let turn = collect_turn(deltas(), &mut shown, true).await?;
         assert!(
             shown
                 .output
@@ -2844,7 +2876,7 @@ mod tests {
 
         let mut hidden = RecordingReporter::default();
         hidden.report(native_step());
-        let turn = collect_turn(deltas(), &mut hidden, false, false).await?;
+        let turn = collect_turn(deltas(), &mut hidden, false).await?;
         assert!(hidden.output.ends_with(" m\nHi"));
         assert_eq!(turn.reasoning, "plan moreagainlast");
 
@@ -2860,7 +2892,7 @@ mod tests {
         ]);
         let mut reporter = RecordingReporter::default();
 
-        let turn = collect_turn(deltas, &mut reporter, true, false).await?;
+        let turn = collect_turn(deltas, &mut reporter, true).await?;
 
         assert_eq!(reporter.output, "");
         assert_eq!(turn.reasoning, "\n\n");
@@ -3014,10 +3046,28 @@ mod tests {
         let (output, result) = run_with_replies("look around", 3, replies).await?;
 
         result?;
-        assert!(output.contains("wrote its tool call as text"));
         assert!(output.contains("🔧 list_files → ."));
         assert!(output.contains("✅ nothing here"));
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_with_missing_arguments_gets_rejection_feedback() -> Result<()> {
+        let root = crate::test_support::unique_temp_dir("openbatrangs-bad-args");
+        let config = test_config(&root, 3);
+        let replies = vec![
+            Reply::openai_stream(&[text_delta("<calls>edit_file(path=\"a.rs\");</calls>")]),
+            Reply::openai_stream(&[text_delta("Done.")]),
+        ];
+
+        let (requests, output) = requests_of_run(&config, "tigress_cub", "fix it", replies).await?;
+
+        assert!(output.contains("Tool call rejected"));
+        assert!(!output.contains("wrote a tool call as text"));
+        assert!(requests[1].contains("Expected arguments for edit_file"));
+
+        std::fs::remove_dir_all(root)?;
         Ok(())
     }
 
@@ -3307,50 +3357,6 @@ mod tests {
         Ok(())
     }
 
-    /// DeepSeek's answer to `tool_choice: "required"` in thinking mode.
-    fn tool_choice_rejected() -> Reply {
-        Reply::bad_request(&json!({"error": {
-            "message": "Thinking mode does not support this tool_choice",
-            "type": "invalid_request_error"
-        }}))
-    }
-
-    #[tokio::test]
-    async fn a_server_that_rejects_a_required_tool_call_is_asked_again_with_auto() -> Result<()> {
-        let root = crate::test_support::unique_temp_dir("openbatrangs-tool-choice");
-        let config = test_config(&root, 3);
-        let replies = vec![
-            tool_choice_rejected(),
-            Reply::openai_stream(&[text_delta("Done.")]),
-        ];
-
-        let (requests, output) = requests_of_run(&config, "deepseek", "hi", replies).await?;
-        let choices: Vec<Value> = requests
-            .iter()
-            .map(|request| {
-                serde_json::from_str::<Value>(request).map(|body| body["tool_choice"].clone())
-            })
-            .collect::<serde_json::Result<_>>()?;
-
-        assert_eq!(choices[0], json!("required"));
-        assert_eq!(choices[1], json!("auto"));
-        assert!(output.contains("does not accept a required tool call"));
-        assert!(output.contains("Done."));
-
-        std::fs::remove_dir_all(root)?;
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn a_second_tool_choice_rejection_fails_the_run() -> Result<()> {
-        let replies = vec![tool_choice_rejected(), tool_choice_rejected()];
-
-        let (_output, result) = run_with_replies("say hi", 3, replies).await?;
-
-        assert!(format!("{result:?}").contains("model call failed at step 1"));
-        Ok(())
-    }
-
     #[tokio::test]
     async fn another_bad_request_is_not_asked_again() -> Result<()> {
         let replies = vec![
@@ -3361,7 +3367,7 @@ mod tests {
         let (output, result) = run_with_replies("say hi", 3, replies).await?;
 
         assert!(format!("{result:?}").contains("context too long"));
-        assert!(!output.contains("does not accept a required tool call"));
+        assert!(!output.contains("Done."));
         Ok(())
     }
 
@@ -3509,7 +3515,7 @@ mod tests {
         fit_to_budget(&mut messages, budget);
 
         let body = request_body("m", &messages, 8_192, true);
-        let prompt_chars = total_chars(&messages) + tools_schema().to_string().len();
+        let prompt_chars = total_chars(&messages);
         let prompt_tokens = (prompt_chars as f64 / CHARS_PER_TOKEN).ceil() as u64;
         let max_tokens = body["max_tokens"].as_u64().unwrap_or(u64::MAX);
         assert!(prompt_tokens + max_tokens <= 8_192);
@@ -3658,10 +3664,18 @@ mod tests {
     }
 
     #[test]
-    fn the_shared_tool_definitions_are_the_ones_sent() {
-        let body = request_body("m", &opening(), 8_192, true);
+    fn every_model_gets_the_ll1_protocol_without_openai_tools() {
+        let messages = vec![
+            Message::System(system_prompt()),
+            Message::User("task".to_string()),
+        ];
+        let body = request_body("m", &messages, 8_192, true);
 
-        assert_eq!(body["tools"], crate::agent::tools_schema());
+        assert!(body.get("tools").is_none());
+        assert!(body.get("tool_choice").is_none());
+        let system = body["messages"][0]["content"].as_str().unwrap_or_default();
+        assert!(system.starts_with("You are a Staff Engineer"));
+        assert!(system.contains("name(param=\"value\");"));
     }
 
     #[test]
@@ -3732,7 +3746,7 @@ mod tests {
             }
         }
 
-        let mut printer = TurnPrinter::new(true, false);
+        let mut printer = TurnPrinter::new(true);
         let mut log = EventLog(Vec::new());
         printer.take(
             Delta::ToolCalls(vec![ToolCallDelta {
@@ -3841,7 +3855,7 @@ mod tests {
         assert!(
             first["messages"][0]["content"]
                 .as_str()
-                .is_some_and(|s| s.contains("<calls> name(param=\"value\"); </calls>"))
+                .is_some_and(|s| s.contains("name(param=\"value\");"))
         );
         let second: Value = serde_json::from_str(&requests[1])?;
         assert!(
@@ -3862,7 +3876,7 @@ mod tests {
     #[test]
     fn calls_grammar_printer_hides_split_calls_tag_and_flushes_literal_angle_bracket() {
         let mut reporter = RecordingReporter::default();
-        let mut printer = TurnPrinter::new(true, true);
+        let mut printer = TurnPrinter::new(true);
 
         printer.take(Delta::Content("<cal".to_string()), &mut reporter);
         printer.take(
@@ -3875,12 +3889,41 @@ mod tests {
         assert!(reporter.output.is_empty());
 
         let mut plain_reporter = RecordingReporter::default();
-        let mut plain_printer = TurnPrinter::new(true, true);
+        let mut plain_printer = TurnPrinter::new(true);
 
         plain_printer.take(Delta::Content("x <cal".to_string()), &mut plain_reporter);
         let plain_turn = plain_printer.finish(&mut plain_reporter);
 
         assert_eq!(plain_turn.content, "x <cal");
         assert!(plain_reporter.output.ends_with("x <cal"));
+    }
+
+    #[test]
+    fn printer_never_swallows_prose_mentioning_tool_names() {
+        let mut reporter = RecordingReporter::default();
+        let mut printer = TurnPrinter::new(true);
+
+        printer.take(
+            Delta::Content("Use:\nread_file(path=\"a.rs\")\nto inspect files.".to_string()),
+            &mut reporter,
+        );
+        let turn = printer.finish(&mut reporter);
+
+        assert!(turn.content.contains("to inspect files."));
+        assert!(reporter.output.contains("to inspect files."));
+    }
+
+    #[tokio::test]
+    async fn terse_finish_summary_promotes_prose_streamed_before_calls() -> Result<()> {
+        let replies = vec![Reply::openai_stream(&[text_delta(
+            "Here is the complete explanation.\n<calls>\nfinish(summary=\"all done\");\n</calls>",
+        )])];
+
+        let (output, result) = run_with_replies("explain it", 3, replies).await?;
+
+        result?;
+        assert!(output.contains("Here is the complete explanation."));
+        assert!(!output.contains("all done"));
+        Ok(())
     }
 }
