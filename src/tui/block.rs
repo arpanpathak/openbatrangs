@@ -578,19 +578,86 @@ const TOOL_INDENT: usize = 6;
 const TOOL_PREVIEW_LINES: usize = 3;
 
 /// The thinking line, and the full reasoning when it is open.
+///
+/// The step header already shows the thinking title, so the folded line
+/// previews the latest thought beyond that title (or a short line-count label
+/// when the reasoning is a single sentence). When expanded, the line shows
+/// only the line-count label so the first line is not printed twice.
 fn thinking_rows(step: &Step, width: usize, highlight: bool, rows: &mut BlockRows) {
     if !has_text(&step.reasoning) {
         return;
     }
 
-    let first_line = step.reasoning.trim().lines().next().unwrap_or_default();
+    let preview = thinking_line_label(step);
     let line = vec![
         Span::raw(format!("  {} ", fold_arrow(step.is_thinking_open))),
-        Span::styled(format!("💭 {first_line}"), Style::new().fg(Color::DarkGray)),
+        Span::styled(format!("💭 {preview}"), Style::new().fg(Color::DarkGray)),
     ];
     rows.push_fitted(line, width, Part::Thinking);
 
     full_reasoning_rows(step, width, highlight, rows);
+}
+
+/// The label on the `💭` fold row: the line count when open, else the latest
+/// reasoning line that differs from the step title, falling back to the line
+/// count when the whole thought is already in the header.
+fn thinking_line_label(step: &Step) -> String {
+    if step.is_thinking_open {
+        return thought_count_label(&step.reasoning);
+    }
+
+    let title = thinking_title(&step.reasoning);
+    thinking_preview(&step.reasoning, &title)
+        .unwrap_or_else(|| thought_count_label(&step.reasoning))
+}
+
+/// Short `thought (N lines)` label for a folded single-sentence or expanded
+/// reasoning block.
+fn thought_count_label(reasoning: &str) -> String {
+    let lines = reasoning
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count()
+        .max(1);
+
+    match lines {
+        1 => "thought (1 line)".to_string(),
+        n => format!("thought ({n} lines)"),
+    }
+}
+
+/// Latest reasoning text beyond `title`, so the thinking line shows live
+/// progress instead of repeating the step header.
+fn thinking_preview(reasoning: &str, title: &str) -> Option<String> {
+    let lines: Vec<&str> = reasoning
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+
+    if lines.len() > 1 {
+        let normalized_title = normalize_thought_line(title);
+        return lines
+            .into_iter()
+            .rev()
+            .find(|line| normalize_thought_line(line) != normalized_title)
+            .map(str::to_string);
+    }
+
+    let only_line = *lines.first()?;
+    let first_end = first_sentence_end(only_line)?;
+    let rest = only_line[first_end..].trim();
+
+    (!rest.is_empty()).then(|| rest.to_string())
+}
+
+/// Strip heading markers and trailing sentence punctuation when comparing a
+/// reasoning line against the step title.
+fn normalize_thought_line(line: &str) -> &str {
+    let line = line.trim();
+    let stripped = heading_text(line).unwrap_or(line);
+
+    stripped.trim_end_matches(['.', '!', '?']).trim()
 }
 
 /// The whole reasoning as Markdown, when the thinking line is open.
@@ -798,19 +865,33 @@ fn format_elapsed(elapsed_ms: u64) -> String {
     }
 }
 
-/// The step title: from the reasoning, else the reply, else the first tool
-/// call; `working` before any of them arrived.
+/// The step title: derived from the reasoning's latest heading or first
+/// sentence, else the reply, else the first tool call, else `working`.
 fn step_title(step: &Step) -> String {
-    let text = [&step.reasoning, &step.reply]
-        .into_iter()
-        .find(|text| has_text(text));
-    let first_tool = step.tools.first().map(|tool| tool.title.clone());
-
-    match (text, first_tool) {
-        (Some(text), _) => title_from_text(text),
-        (None, Some(title)) => title,
-        (None, None) => "working".to_string(),
+    if has_text(&step.reasoning) {
+        return thinking_title(&step.reasoning);
     }
+
+    if has_text(&step.reply) {
+        return title_from_text(&step.reply);
+    }
+
+    if let Some(tool) = step.tools.first() {
+        return tool.title.clone();
+    }
+
+    "working".to_string()
+}
+
+/// The step title for a reasoning block: the latest Markdown heading (`**…**`
+/// or `# …`) so multi-phase thoughts update their title as thinking moves on,
+/// or else the first sentence.
+fn thinking_title(text: &str) -> String {
+    text.lines()
+        .rev()
+        .find_map(heading_text)
+        .map(str::to_string)
+        .unwrap_or_else(|| first_sentence(text))
 }
 
 /// The model's own heading when the text starts with one (`**Checking the
@@ -822,18 +903,35 @@ pub(super) fn title_from_text(text: &str) -> String {
 /// The heading on the first line of `text`, if it is a bold line or a
 /// Markdown heading.
 fn heading_title(text: &str) -> Option<String> {
-    let first_line = text.trim_start().lines().next()?.trim();
-    let bold = first_line
+    let first_line = text.trim_start().lines().next()?;
+
+    heading_text(first_line).map(str::to_string)
+}
+
+/// The inner text of a single Markdown heading line (`**Title**` or `# Title`).
+fn heading_text(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    let bold = trimmed
         .strip_prefix("**")
         .and_then(|rest| rest.strip_suffix("**"));
-    let heading = first_line
+    let heading = trimmed
         .strip_prefix('#')
         .map(|rest| rest.trim_start_matches('#'));
 
     bold.or(heading)
         .map(str::trim)
         .filter(|title| !title.is_empty())
-        .map(str::to_string)
+}
+
+/// Byte offset immediately after the first sentence-ending character in
+/// `trimmed`, if any.
+fn first_sentence_end(trimmed: &str) -> Option<usize> {
+    trimmed
+        .char_indices()
+        .find(|&(index, character)| {
+            ends_sentence(character, &trimmed[index + character.len_utf8()..])
+        })
+        .map(|(index, character)| index + character.len_utf8())
 }
 
 /// The text up to the first sentence end or line break.
@@ -933,13 +1031,50 @@ mod tests {
         let rows = row_texts(&mut block, 80);
 
         assert_eq!(rows[0], "▾ Step 3/10 · Checking the tests · qwen · running");
-        assert_eq!(rows[1], "  ▸ 💭 **Checking the tests**");
+        assert_eq!(rows[1], "  ▸ 💭 I should run them.");
         assert_eq!(rows[2], "  → run_command, read_file");
         assert_eq!(rows[3], "    Running cargo test.");
         assert_eq!(rows[4], "  ▸ ✓ run_command → cargo test · ✓ 4 passed");
         assert_eq!(rows[5], "      test result: ok");
         assert_eq!(rows[6], "  ▸ … read_file → a.rs · … running");
         assert_eq!(rows.len(), 7);
+    }
+
+    #[test]
+    fn thinking_title_tracks_latest_heading_and_never_duplicates_in_preview() {
+        let mut step = Step::new(1, None, "m".to_string());
+        step.reasoning = "**Inspecting Cargo.toml**\nReading version.\n\
+            **Planning the fix**\nUpdating parser now."
+            .to_string();
+        let mut block = Block::new(BlockContent::Step(step));
+
+        let folded = row_texts(&mut block, 80);
+        assert_eq!(folded[0], "▾ Step 1 · Planning the fix · m · running");
+        assert_eq!(folded[1], "  ▸ 💭 Updating parser now.");
+
+        assert!(block.toggle(Part::Thinking));
+        let open = row_texts(&mut block, 80);
+        assert_eq!(open[1], "  ▾ 💭 thought (4 lines)");
+        assert!(open.contains(&"    Updating parser now.".to_string()));
+    }
+
+    #[test]
+    fn single_line_reasoning_never_repeats_title_on_thinking_line() {
+        let mut step = Step::new(1, None, "m".to_string());
+        step.reasoning = "Check Cargo.toml. Inspect dependencies next.".to_string();
+        let mut block = Block::new(BlockContent::Step(step));
+
+        let rows = row_texts(&mut block, 80);
+        assert_eq!(rows[0], "▾ Step 1 · Check Cargo.toml · m · running");
+        assert_eq!(rows[1], "  ▸ 💭 Inspect dependencies next.");
+
+        let mut single = Step::new(2, None, "m".to_string());
+        single.reasoning = "Check Cargo.toml.".to_string();
+        let mut single_block = Block::new(BlockContent::Step(single));
+
+        let rows = row_texts(&mut single_block, 80);
+        assert_eq!(rows[0], "▾ Step 2 · Check Cargo.toml · m · running");
+        assert_eq!(rows[1], "  ▸ 💭 thought (1 line)");
     }
 
     #[test]

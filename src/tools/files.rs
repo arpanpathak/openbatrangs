@@ -93,6 +93,14 @@ fn is_file_or_error(entry: &Result<DirEntry>) -> bool {
         .map_or(true, |entry| entry.file_type().is_file())
 }
 
+/// Whether a walk item is a file, a directory, or an error that must reach
+/// the caller. The starting directory itself is never listed.
+fn is_listed_entry(entry: &Result<DirEntry>) -> bool {
+    entry.as_ref().map_or(true, |entry| {
+        entry.depth() > 0 && (entry.file_type().is_file() || entry.file_type().is_dir())
+    })
+}
+
 /// The model's `path` resolved inside the workspace in canonical form, or an
 /// error when it is not a directory or escapes the workspace.
 fn canonical_directory(root: &Path, path: &str) -> Result<PathBuf> {
@@ -152,7 +160,7 @@ fn closing_note(count: usize, limit: usize, nothing_found: &str, unit: &str) -> 
     }
 }
 
-/// List files in a directory as a human-readable string.
+/// List files and directories under a path as a human-readable string.
 ///
 /// # Arguments
 /// - `root`: workspace root used for path safety.
@@ -160,30 +168,31 @@ fn closing_note(count: usize, limit: usize, nothing_found: &str, unit: &str) -> 
 /// - `max_depth`: maximum recursion depth.
 ///
 /// # Returns
-/// One line per file: relative path and byte size.
+/// One line per entry: relative path and byte size for files, or
+/// `relative/ (directory)` for directories.
 pub(crate) fn list_files(root: &Path, path: &str, max_depth: usize) -> Result<String> {
     let directory = canonical_directory(root, path)?;
     let canonical_root = canonical_root(root)?;
 
     // The walk is lazy, so it stops at the first error or at the listing limit.
-    let files: Vec<DirEntry> = walker(&directory, &canonical_root, max_depth)
+    let entries: Vec<DirEntry> = walker(&directory, &canonical_root, max_depth)
         .map(|entry| entry.context("walkdir error"))
-        .filter(is_file_or_error)
+        .filter(is_listed_entry)
         .take(MAX_LISTED_FILES)
         .collect::<Result<_>>()?;
 
-    Ok(truncate(listing_text(&files, root, &canonical_root)))
+    Ok(truncate(listing_text(&entries, root, &canonical_root)))
 }
 
-/// One line per file with its relative path and size, then the closing note.
-fn listing_text(files: &[DirEntry], root: &Path, canonical_root: &Path) -> String {
-    let mut listing: String = files
+/// One line per entry with its relative path and size, then the closing note.
+fn listing_text(entries: &[DirEntry], root: &Path, canonical_root: &Path) -> String {
+    let mut listing: String = entries
         .iter()
-        .map(|file| listing_line(file, root, canonical_root))
+        .map(|entry| listing_line(entry, root, canonical_root))
         .collect();
 
     listing.push_str(&closing_note(
-        files.len(),
+        entries.len(),
         MAX_LISTED_FILES,
         "no files found",
         "files",
@@ -192,10 +201,13 @@ fn listing_text(files: &[DirEntry], root: &Path, canonical_root: &Path) -> Strin
     listing
 }
 
-/// `path (size bytes)` for one listed file; the size is 0 when it cannot be read.
-fn listing_line(file: &DirEntry, root: &Path, canonical_root: &Path) -> String {
-    let relative = relative_to_root(file.path(), root, canonical_root).to_string_lossy();
-    let size = file.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+/// `path (size bytes)` for a file, or `path/ (directory)` for a directory.
+fn listing_line(entry: &DirEntry, root: &Path, canonical_root: &Path) -> String {
+    let relative = relative_to_root(entry.path(), root, canonical_root).to_string_lossy();
+    if entry.file_type().is_dir() {
+        return format!("{relative}/ (directory)\n");
+    }
+    let size = entry.metadata().map(|metadata| metadata.len()).unwrap_or(0);
 
     format!("{relative} ({size} bytes)\n")
 }
@@ -424,8 +436,11 @@ pub(crate) fn edit_file(
     new_string: &str,
     replace_all: bool,
 ) -> Result<String> {
-    refuse_empty_old_string(old_string)?;
+    if !resolve_in_root(root, path)?.exists() {
+        bail!("{path} does not exist; use write_file to create a new file");
+    }
     let file = editable_file(root, path)?;
+    refuse_empty_old_string(old_string)?;
     let content = fs::read_to_string(&file).context("failed to read file (may be binary)")?;
     let (old_string, new_string) = with_file_line_endings(&content, old_string, new_string);
     refuse_applied_edit(&content, &old_string, &new_string, path)?;
@@ -1175,7 +1190,7 @@ mod tests {
         assert!(format!("{missing:?}").contains("was not found"));
         assert!(format!("{ambiguous:?}").contains("appears 2 times"));
         assert!(format!("{empty:?}").contains("must not be empty"));
-        assert!(format!("{not_a_file:?}").contains("not a file"));
+        assert!(format!("{not_a_file:?}").contains("does not exist; use write_file"));
         assert_eq!(fs::read_to_string(root.join("lib.rs"))?, "a a");
 
         fs::remove_dir_all(root)?;
@@ -1735,6 +1750,36 @@ mod tests {
         assert!(format!("{err:?}").contains("duplicate old lines"));
         assert_eq!(fs::read_to_string(root.join("gen.py"))?, original);
 
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+    #[test]
+    fn list_files_shows_existing_directories_including_empty_ones() -> Result<()> {
+        let root = temp_dir();
+        fs::create_dir_all(root.join("src/parser"))?;
+        fs::create_dir_all(root.join("src/tools/parser"))?;
+        fs::write(root.join("src/main.rs"), "fn main() {}")?;
+
+        let output = list_files(&root, ".", 2)?;
+
+        assert!(output.contains("src/parser/ (directory)"), "{output}");
+        assert!(output.contains("src/tools/ (directory)"), "{output}");
+        assert!(output.contains("src/main.rs (12 bytes)"), "{output}");
+
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn edit_file_on_missing_file_points_to_write_file() -> Result<()> {
+        let root = temp_dir();
+        let error = edit_file(&root, "src/new.rs", "", "content", false);
+        let message = format!("{error:?}");
+
+        assert!(
+            message.contains("does not exist; use write_file"),
+            "{message}"
+        );
         fs::remove_dir_all(root)?;
         Ok(())
     }

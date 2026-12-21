@@ -779,12 +779,12 @@ mod tests {
         let lines = texts(&transcript.visible_lines(60, 0, 10, false));
 
         assert_eq!(lines[0], "▾ Step 1/5 · Plan it · m · running");
-        assert_eq!(lines[1], "  ▸ 💭 Plan it.");
+        assert_eq!(lines[1], "  ▸ 💭 thought (1 line)");
 
         transcript.finish_running_step();
         let lines = texts(&transcript.visible_lines(60, 0, 10, false));
         assert!(lines[0].starts_with("▾ Step 1/5 · Plan it · m · "));
-        assert_eq!(lines[1], "  ▸ 💭 Plan it.");
+        assert_eq!(lines[1], "  ▸ 💭 thought (1 line)");
     }
 
     #[test]
@@ -854,7 +854,7 @@ mod tests {
             Some(RowHit {
                 block: 0,
                 part: Part::Thinking,
-                text: "  ▸ 💭 think".to_string(),
+                text: "  ▸ 💭 thought (1 line)".to_string(),
             })
         );
         assert!(transcript.row_at(60, 99).is_none());

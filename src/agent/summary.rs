@@ -23,13 +23,33 @@ pub(super) fn result_summary(tool: &Tool, output: &str) -> String {
             ..
         } => line_change_summary(new_string, old_string),
         Tool::GrepFiles { .. } => counted(output.lines().count(), "match", "matches"),
+        Tool::ReadFile { .. } => read_summary(output),
         Tool::ListFiles { .. }
-        | Tool::ReadFile { .. }
         | Tool::WebSearch { .. }
         | Tool::WebRead { .. }
         | Tool::Finish { .. }
         | Tool::AskUser { .. } => counted(output.lines().count(), "line", "lines"),
     }
+}
+
+/// `1 line` from the `lines 1-1 of N` header of a `read_file` result, so the
+/// tool line reports the file's line count instead of counting the header
+/// line. Falls back to counting output lines when there is no header.
+fn read_summary(output: &str) -> String {
+    static TOTAL: OnceLock<Option<Regex>> = OnceLock::new();
+    let pattern = TOTAL.get_or_init(|| Regex::new(r"lines \d+-\d+ of (\d+)").ok());
+
+    let total = pattern
+        .iter()
+        .flat_map(|pattern| pattern.captures(output))
+        .filter_map(|captures| captures.get(1)?.as_str().parse::<usize>().ok())
+        .next();
+
+    counted(
+        total.unwrap_or_else(|| output.lines().count()),
+        "line",
+        "lines",
+    )
 }
 
 /// `4 passed` for a successful test run, otherwise the exit code.
@@ -140,5 +160,13 @@ mod tests {
         assert_eq!(result_summary(&grep, "a\nb"), "2 matches");
         assert_eq!(result_summary(&read, "one"), "1 line");
         assert_eq!(result_summary(&read, ""), "0 lines");
+        assert_eq!(
+            result_summary(&read, "--- a.rs (lines 1-1 of 1) ---\nhello"),
+            "1 line"
+        );
+        assert_eq!(
+            result_summary(&read, "--- a.rs (lines 1-3 of 10) ---\na\nb\nc"),
+            "10 lines"
+        );
     }
 }
