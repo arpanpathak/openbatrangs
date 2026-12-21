@@ -386,12 +386,20 @@ impl<R: Reporter, C: Confirmer> JsonRun<'_, R, C> {
         let cwd = &self.config.cwd;
         let report = run_tool_call(self.config, cwd, &tool, &mut self.files, self.confirmer).await;
         let files_changed = self.files.changed.len() > changes_before;
+        if files_changed {
+            self.repeat_guard.record_progress();
+        }
         self.finish_gate
             .record_tool_result(&tool, &report.output, files_changed);
 
-        let model_result = self
-            .repeat_guard
-            .model_result(&name, &arguments, &report.output);
+        let model_result = match report.success {
+            true => self
+                .repeat_guard
+                .model_result(&name, &arguments, &report.output),
+            false => self
+                .repeat_guard
+                .model_failure(&name, &arguments, &report.output),
+        };
         let tool_result = format!("{TOOL_RESULT_PREFIX}\n{model_result}");
         self.reporter.report(AgentEvent::ToolResult {
             id,
