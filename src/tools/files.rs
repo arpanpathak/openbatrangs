@@ -653,12 +653,34 @@ fn missing_text_help(content: &str, old_string: &str, path: &str) -> String {
         true => "It differs from old_string only in whitespace, such as indentation.\n",
         false => "",
     };
+    let diff_note = first_diff_note(&closest.text, old_string, closest.first);
 
     format!(
         "old_string was not found in {path}. The closest text in the file, lines {}-{}, is:\n\
-         {}\n{whitespace_note}Copy old_string exactly from the file.",
+         {}\n{whitespace_note}{diff_note}Copy old_string exactly from the file.",
         closest.first, closest.last, closest.text
     )
+}
+
+/// Diagnostic naming the first line where `old_string` diverges from the
+/// matched file excerpt, so multi-line mismatches pinpoint blank-line or
+/// indentation differences immediately.
+fn first_diff_note(excerpt: &str, old_string: &str, first_line: usize) -> String {
+    let diff = excerpt
+        .lines()
+        .zip(old_string.lines())
+        .enumerate()
+        .find(|(_, (actual, expected))| actual != expected);
+
+    match diff {
+        Some((offset, (actual, expected))) => format!(
+            "First difference at line {}: old_string has {:?}, file has {:?}.\n",
+            first_line + offset,
+            expected,
+            actual
+        ),
+        None => String::new(),
+    }
 }
 
 /// Lines of a file shown in an error.
@@ -692,7 +714,20 @@ fn closest_lines(content: &str, old_string: &str) -> Option<Excerpt> {
             .map(|file_index| (*wanted_index, file_index))
     })?;
 
-    let first = file_index.saturating_sub(wanted_index);
+    let first = match wanted.iter().min_by_key(|(index, _)| *index).and_then(
+        |(first_wanted, first_line)| {
+            file_lines
+                .iter()
+                .position(|file_line| file_line.trim() == *first_line)
+                .filter(|&pos| {
+                    pos <= file_index && file_index - pos <= old_string.lines().count() + 2
+                })
+                .map(|pos| pos.saturating_sub(*first_wanted))
+        },
+    ) {
+        Some(aligned) => aligned,
+        None => file_index.saturating_sub(wanted_index),
+    };
     let count = old_string.lines().count().min(MAX_CLOSEST_LINES);
     let last = (first + count).min(file_lines.len());
 
@@ -1165,6 +1200,7 @@ mod tests {
                 "    if lang.is_empty() {\n",
                 "        html.push_str(\"<code>\");\n",
                 "    }\n",
+                "First difference at line 3: old_string has \"        html.push_str(\\\"<code\\\");\", file has \"        html.push_str(\\\"<code>\\\");\".\n",
                 "Copy old_string exactly from the file.",
             )
         );
@@ -1780,6 +1816,28 @@ mod tests {
             message.contains("does not exist; use write_file"),
             "{message}"
         );
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn missed_multi_line_edit_pinpoints_the_first_differing_line() -> Result<()> {
+        let root = temp_dir();
+        fs::write(
+            root.join("cache.rs"),
+            "fn put() {\n    remove();\n\n    evicted += 1;\n}\n",
+        )?;
+
+        let error = edit_file(
+            &root,
+            "cache.rs",
+            "fn put() {\n    remove();\n    evicted += 1;\n}",
+            "fn put() {}",
+            false,
+        );
+        let message = format!("{error:?}");
+
+        assert!(message.contains("First difference at line 3:"), "{message}");
         fs::remove_dir_all(root)?;
         Ok(())
     }

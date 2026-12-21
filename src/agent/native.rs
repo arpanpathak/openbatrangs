@@ -27,7 +27,7 @@ use super::quality::{FinishGate, command_succeeded};
 use super::repeats::RepeatGuard;
 use super::research::task_with_documentation;
 use super::runaway::ends_in_a_loop;
-use super::tool::{Tool, ToolCall, ToolName, strip_code_fence};
+use super::tool::{Tool, ToolCall, ToolName, path_arg, strip_code_fence};
 use super::{
     AgentConfig, AgentEvent, Confirmer, HistorySink, LoopKind, Reporter, RunContinuation, TextKind,
     earlier_turns_section, effective_context, ensure_workspace_exists,
@@ -103,16 +103,19 @@ struct CallOutcome {
     summary: Option<String>,
     /// Question of the last `ask_user` call.
     question: Option<Question>,
+    /// Whether any tool call in this turn failed or was rejected.
+    had_failure: bool,
 }
 
 impl CallOutcome {
-    /// Ask the user when a call asked a question, finish when a call
-    /// finished, and take another step otherwise.
+    /// Ask the user when a call asked a question; ignore `finish` if another
+    /// call in the same turn failed; otherwise finish or take another step.
     fn next_state(self, prose_before_calls: &str) -> State {
-        match (self.question, self.summary) {
-            (Some(question), _) => State::AskUser(question),
-            (None, Some(summary)) => finish_state(summary, prose_before_calls),
-            (None, None) => State::Ask,
+        match (self.had_failure, self.question, self.summary) {
+            (_, Some(question), _) => State::AskUser(question),
+            (true, None, _) => State::Ask,
+            (false, None, Some(summary)) => finish_state(summary, prose_before_calls),
+            (false, None, None) => State::Ask,
         }
     }
 }
@@ -608,14 +611,13 @@ impl TurnPrinter {
     }
 }
 
-/// Extract the first tool identifier from the opening of a `<calls>` block
+/// Extract the first known [`ToolName`] from the opening of a `<calls>` block
 /// once its terminating `(` or whitespace has arrived.
-fn extract_calls_tool_name(head: &str) -> Option<&str> {
+fn extract_calls_tool_name(head: &str) -> Option<&'static str> {
     let body = head.strip_prefix(CALLS_OPEN).unwrap_or(head).trim_start();
     let end = body.find(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')?;
-    let ident = &body[..end];
 
-    (!ident.is_empty()).then_some(ident)
+    ToolName::parse(&body[..end]).map(ToolName::as_str)
 }
 
 /// Byte length of the longest suffix of `text` that is a non-empty strict
@@ -898,6 +900,15 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
             self.execute_one(call, &mut outcome).await;
         }
 
+        if outcome.had_failure && outcome.summary.is_some() {
+            self.record(Message::User(
+                "Finish ignored: a tool call in the same turn failed. Fix the error before calling finish."
+                    .to_string(),
+            ));
+            self.reporter
+                .notice("\n⚠️  Finish ignored: a tool call in the same turn failed.".to_string());
+        }
+
         self.repeat_guard.allow(outcome.next_state(&prose))
     }
 
@@ -968,8 +979,8 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
             Ok(Tool::AskUser { question }) => {
                 outcome.question = Some(self.acknowledge_question(id, question))
             }
-            Ok(tool) => self.run_tool(id, call, tool).await,
-            Err(error) => self.reject(id, call, &error),
+            Ok(tool) => self.run_tool(id, call, tool, outcome).await,
+            Err(error) => self.reject(id, call, &error, outcome),
         }
     }
 
@@ -996,7 +1007,13 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
     }
 
     /// Execute one tool, report it, and append its result to the conversation.
-    async fn run_tool(&mut self, id: String, call: &Invocation, tool: Tool) {
+    async fn run_tool(
+        &mut self,
+        id: String,
+        call: &Invocation,
+        tool: Tool,
+        outcome: &mut CallOutcome,
+    ) {
         self.reporter.report(AgentEvent::ToolCall {
             id: id.clone(),
             name: call.name.clone(),
@@ -1007,6 +1024,10 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         let cwd = &self.config.cwd;
         let report = run_tool_call(self.config, cwd, &tool, &mut self.files, self.confirmer).await;
         let files_changed = self.files.changed.len() > changes_before;
+        if files_changed {
+            self.repeat_guard.record_progress();
+        }
+        outcome.had_failure |= !report.success;
         self.finish_gate
             .record_tool_result(&tool, &report.output, files_changed);
 
@@ -1016,22 +1037,34 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
             summary: report.summary,
             output: report.output.clone(),
         });
-        let content = self
-            .repeat_guard
-            .model_result(&call.name, &call.arguments, &report.output);
+        let content = match report.success {
+            true => self
+                .repeat_guard
+                .model_result(&call.name, &call.arguments, &report.output),
+            false => self
+                .repeat_guard
+                .model_failure(&call.name, &call.arguments, &report.output),
+        };
         self.record(Message::Tool { id, content });
     }
 
     /// Record a rejected call with its expected signature so the model can
     /// fix the argument names on its next step, and feed it to the repeat
     /// guard so identical bad calls cannot loop indefinitely.
-    fn reject(&mut self, id: String, call: &Invocation, error: &anyhow::Error) {
+    fn reject(
+        &mut self,
+        id: String,
+        call: &Invocation,
+        error: &anyhow::Error,
+        outcome: &mut CallOutcome,
+    ) {
+        outcome.had_failure = true;
         self.reporter
             .notice(format!("\n⚠️  Tool call rejected: {error}"));
         let feedback = rejection_feedback(call, error);
         let content = self
             .repeat_guard
-            .model_result(&call.name, &call.arguments, &feedback);
+            .model_failure(&call.name, &call.arguments, &feedback);
         self.record(Message::Tool { id, content });
     }
 
@@ -1282,10 +1315,8 @@ fn written_path(call: &Invocation) -> Option<String> {
         return None;
     }
 
-    parse_arguments(&call.arguments)
-        .get("path")
-        .and_then(Value::as_str)
-        .map(str::to_string)
+    let arguments = parse_arguments(&call.arguments);
+    path_arg(&arguments).ok().flatten().map(str::to_string)
 }
 
 /// The heading [`initial_user_message`] puts before the task.
@@ -3691,9 +3722,7 @@ mod tests {
 
         assert!(message.contains("edit_file requires 'old_string'"));
         assert!(message.contains("You sent keys: content, path."));
-        assert!(
-            message.contains("Expected arguments for edit_file: file_path, old_string, new_string")
-        );
+        assert!(message.contains("Expected arguments for edit_file: path, old_string, new_string"));
         assert!(message.contains("call write_file instead of edit_file"));
     }
 
@@ -3722,7 +3751,7 @@ mod tests {
     }
 
     #[test]
-    fn write_file_missing_path_hint_suggests_path_first_or_run_command() {
+    fn write_file_missing_path_hint_suggests_path_and_content() {
         let call = Invocation {
             id: "c1".to_string(),
             name: "write_file".to_string(),
@@ -3733,8 +3762,8 @@ mod tests {
         let message = rejection_feedback(&call, &error);
 
         assert!(message.contains("You sent keys: content."));
-        assert!(message.contains("Put 'path' first before 'text'"));
-        assert!(message.contains("run_command"));
+        assert!(message.contains("Expected arguments for write_file: path, content."));
+        assert!(message.contains("Include 'path' along with 'content'"));
     }
 
     #[test]
@@ -3925,5 +3954,34 @@ mod tests {
         assert!(output.contains("Here is the complete explanation."));
         assert!(!output.contains("all done"));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn finish_beside_a_failing_tool_call_is_ignored_until_fixed() -> Result<()> {
+        let replies = vec![
+            Reply::openai_stream(&[text_delta(
+                "<calls>\nread_file(path=\"missing.rs\");\nfinish(summary=\"All good!\");\n</calls>",
+            )]),
+            Reply::openai_stream(&[text_delta(
+                "<calls>\nfinish(summary=\"Handled missing file.\");\n</calls>",
+            )]),
+        ];
+
+        let (output, result) = run_with_replies("read missing.rs", 4, replies).await?;
+
+        result?;
+        assert!(output.contains("Finish ignored: a tool call in the same turn failed."));
+        assert!(!output.contains("All good!"));
+        assert!(output.contains("Handled missing file."));
+        Ok(())
+    }
+
+    #[test]
+    fn extract_calls_tool_name_rejects_unknown_identifiers() {
+        assert_eq!(
+            extract_calls_tool_name("<calls>\nread_file("),
+            Some("read_file")
+        );
+        assert_eq!(extract_calls_tool_name("<calls>\nnot_a_tool("), None);
     }
 }

@@ -221,9 +221,9 @@ impl ToolName {
             Self::GrepFiles => "pattern (optional: path, max_results)",
             Self::WebSearch => "query",
             Self::WebRead => "url",
-            Self::WriteFile => "path, text",
-            Self::AppendFile => "path, text",
-            Self::EditFile => "file_path, old_string, new_string (optional: replace_all)",
+            Self::WriteFile => "path, content",
+            Self::AppendFile => "path, content",
+            Self::EditFile => "path, old_string, new_string (optional: replace_all)",
             Self::RunCommand => "command",
             Self::Finish => "optional: summary",
             Self::AskUser => "question (optional: options, multiple)",
@@ -244,8 +244,7 @@ impl ToolName {
                 Some("If you want to rewrite the whole file, call write_file instead of edit_file.")
             }
             Self::WriteFile | Self::AppendFile if has_content && !has_path => Some(
-                "Put 'path' first before 'text', or write the file using run_command if the \
-                 server's tool parser keeps dropping 'path'.",
+                "Include 'path' along with 'content', e.g. write_file(path=\"...\", content=\"\"\"...\"\"\").",
             ),
             Self::ListFiles
             | Self::ReadFile
@@ -355,7 +354,7 @@ fn web_read_tool(args: &Value) -> Result<Tool> {
 fn write_file_tool(args: &Value) -> Result<Tool> {
     Ok(Tool::WriteFile {
         path: required_path_arg(args, "write_file")?.to_string(),
-        content: required_aliased_string_arg(args, &CONTENT_ALIASES, "text", "write_file")?
+        content: required_aliased_string_arg(args, &CONTENT_ALIASES, "content", "write_file")?
             .to_string(),
     })
 }
@@ -364,7 +363,7 @@ fn write_file_tool(args: &Value) -> Result<Tool> {
 fn append_file_tool(args: &Value) -> Result<Tool> {
     Ok(Tool::AppendFile {
         path: required_path_arg(args, "append_file")?.to_string(),
-        content: required_aliased_string_arg(args, &CONTENT_ALIASES, "text", "append_file")?
+        content: required_aliased_string_arg(args, &CONTENT_ALIASES, "content", "append_file")?
             .to_string(),
     })
 }
