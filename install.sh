@@ -1,15 +1,22 @@
 #!/bin/sh
-# Install or update openbatrangs from the latest GitHub release.
+# Install or update openbatrangs on macOS or Linux.
 #
+# Latest release (prebuilt SHA-256 verified binary):
 #   curl -fsSL https://github.com/arpanpathak/openbatrangs/releases/latest/download/install.sh | sh
 #
-# OPENBATRANGS_VERSION      release tag to install, such as v0.3.0 (default: latest)
+# From a git branch (builds from source into the same install dir):
+#   curl -fsSL https://raw.githubusercontent.com/arpanpathak/openbatrangs/<branch>/install.sh \
+#     | OPENBATRANGS_BRANCH=<branch> sh
+#
+# OPENBATRANGS_VERSION      release tag to install, such as v0.5.18 (default: latest)
+# OPENBATRANGS_BRANCH       git branch to build and install from source instead of a release
 # OPENBATRANGS_INSTALL_DIR  folder for the binary (default: ~/.local/bin, or
 #                           /usr/local/bin for root)
 set -eu
 
 REPO="arpanpathak/openbatrangs"
 VERSION="${OPENBATRANGS_VERSION:-latest}"
+BRANCH="${OPENBATRANGS_BRANCH:-}"
 
 if [ "${VERSION}" = "latest" ]; then
   BASE_URL="https://github.com/${REPO}/releases/latest/download"
@@ -26,7 +33,7 @@ step() {
   printf '\033[36m==>\033[0m %s\n' "$1"
 }
 
-# The release target for this system, such as aarch64-unknown-linux-gnu.
+# The release target for this system, such as aarch64-apple-darwin.
 target() {
   case "$(uname -s)" in
     Linux) suffix="unknown-linux-gnu" ;;
@@ -75,41 +82,95 @@ verify() {
   [ "${actual}" = "${expected}" ] || fail "checksum mismatch for openbatrangs-$2"
 }
 
+# Install binary from a release archive with SHA-256 verification.
+install_release() {
+  TARGET="$(target)"
+  TMP_BIN="$(mktemp "${BIN_DIR}/.openbatrangs.XXXXXX")"
+  trap 'rm -f "${TMP_BIN}"' EXIT HUP INT TERM
+
+  if [ -t 2 ]; then
+    CURL_PROGRESS="--progress-bar"
+  else
+    CURL_PROGRESS="-sS"
+  fi
+
+  step "Downloading openbatrangs for ${TARGET}"
+  curl -fL ${CURL_PROGRESS} \
+    --connect-timeout 15 \
+    --speed-time 20 \
+    --speed-limit 10240 \
+    --retry 3 \
+    --retry-delay 2 \
+    -o "${TMP_BIN}" "${BASE_URL}/openbatrangs-${TARGET}" ||
+    fail "download failed from ${BASE_URL}"
+
+  step "Verifying the SHA-256 checksum"
+  verify "${TMP_BIN}" "${TARGET}"
+
+  step "Installing to ${BIN_DIR}/openbatrangs"
+  chmod 755 "${TMP_BIN}"
+  mv -f "${TMP_BIN}" "${BIN_DIR}/openbatrangs"
+  trap - EXIT HUP INT TERM
+}
+
+# Build and install directly from a git branch into BIN_DIR.
+install_branch() {
+  command -v git >/dev/null 2>&1 || fail "git is required to build from branch ${BRANCH}"
+
+  if [ -f "${HOME}/.cargo/env" ]; then
+    # shellcheck source=/dev/null
+    . "${HOME}/.cargo/env"
+  fi
+
+  if ! command -v cargo >/dev/null 2>&1; then
+    step "Installing Rust toolchain via rustup"
+    curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path
+    # shellcheck source=/dev/null
+    . "${HOME}/.cargo/env"
+  fi
+
+  TMP_SRC="$(mktemp -d "${TMPDIR:-/tmp}/openbatrangs-build.XXXXXX")"
+  trap 'rm -rf "${TMP_SRC}"' EXIT HUP INT TERM
+
+  step "Cloning ${REPO} (${BRANCH})"
+  git clone --depth 1 --branch "${BRANCH}" "https://github.com/${REPO}.git" "${TMP_SRC}"
+
+  step "Building release binary"
+  (cd "${TMP_SRC}" && cargo build --release --locked)
+
+  step "Installing to ${BIN_DIR}/openbatrangs"
+  TMP_BIN="$(mktemp "${BIN_DIR}/.openbatrangs.XXXXXX")"
+  cp "${TMP_SRC}/target/release/openbatrangs" "${TMP_BIN}"
+  chmod 755 "${TMP_BIN}"
+  mv -f "${TMP_BIN}" "${BIN_DIR}/openbatrangs"
+  rm -rf "${TMP_SRC}"
+  trap - EXIT HUP INT TERM
+}
+
 command -v curl >/dev/null 2>&1 || fail "curl is required"
 
-TARGET="$(target)"
 BIN_DIR="$(install_dir)"
 mkdir -p "${BIN_DIR}"
-TMP_BIN="$(mktemp "${BIN_DIR}/.openbatrangs.XXXXXX")"
-trap 'rm -f "${TMP_BIN}"' EXIT HUP INT TERM
 
-if [ -t 2 ]; then
-  CURL_PROGRESS="--progress-bar"
+if [ -n "${BRANCH}" ]; then
+  install_branch
 else
-  CURL_PROGRESS="-sS"
+  install_release
 fi
 
-step "Downloading openbatrangs for ${TARGET}"
-curl -fL ${CURL_PROGRESS} \
-  --connect-timeout 15 \
-  --speed-time 20 \
-  --speed-limit 10240 \
-  --retry 3 \
-  --retry-delay 2 \
-  -o "${TMP_BIN}" "${BASE_URL}/openbatrangs-${TARGET}" ||
-  fail "download failed from ${BASE_URL}"
-
-step "Verifying the SHA-256 checksum"
-verify "${TMP_BIN}" "${TARGET}"
-
-step "Installing to ${BIN_DIR}/openbatrangs"
-chmod 755 "${TMP_BIN}"
-mv -f "${TMP_BIN}" "${BIN_DIR}/openbatrangs"
-trap - EXIT HUP INT TERM
+if [ "$(uname -s)" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
+  xattr -d com.apple.quarantine "${BIN_DIR}/openbatrangs" 2>/dev/null || true
+fi
 
 case ":${PATH}:" in
   *":${BIN_DIR}:"*) ;;
-  *) printf '\n%s is not on your PATH. Add it with:\n  export PATH="%s:$PATH"\n' "${BIN_DIR}" "${BIN_DIR}" ;;
+  *)
+    if [ "$(uname -s)" = "Darwin" ]; then
+      printf '\n%s is not on your PATH. Add it to ~/.zshrc with:\n  echo '\''export PATH="%s:$PATH"'\'' >> ~/.zshrc && source ~/.zshrc\n' "${BIN_DIR}" "${BIN_DIR}"
+    else
+      printf '\n%s is not on your PATH. Add it with:\n  export PATH="%s:$PATH"\n' "${BIN_DIR}" "${BIN_DIR}"
+    fi
+    ;;
 esac
 
 printf '\n\033[32mopenbatrangs %s is installed.\033[0m Connect it to your model server:\n' \

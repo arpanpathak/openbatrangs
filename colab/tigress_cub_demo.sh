@@ -104,8 +104,13 @@ detect_gpu_profile() {
 
 install_openbatrangs() {
     if ! command -v openbatrangs > /dev/null 2>&1; then
-        bold "Installing openBatarangs release binary (SHA-256 verified)"
-        curl -fsSL https://github.com/arpanpathak/openbatrangs/releases/latest/download/install.sh | sh
+        if [ -n "${OPENBATRANGS_BRANCH:-}" ]; then
+            bold "Installing openBatarangs from branch ${OPENBATRANGS_BRANCH}"
+            curl -fsSL "https://raw.githubusercontent.com/arpanpathak/openbatrangs/${OPENBATRANGS_BRANCH}/install.sh" | OPENBATRANGS_BRANCH="${OPENBATRANGS_BRANCH}" sh
+        else
+            bold "Installing openBatarangs release binary (SHA-256 verified)"
+            curl -fsSL https://github.com/arpanpathak/openbatrangs/releases/latest/download/install.sh | sh
+        fi
         export PATH="${HOME}/.local/bin:${PATH}"
     else
         bold "openBatarangs already installed: $(openbatrangs --version)"
@@ -128,8 +133,6 @@ setup_vllm() {
                 --enable-chunked-prefill \
                 --enable-prefix-caching \
                 --reasoning-parser gemma4 \
-                --enable-auto-tool-choice \
-                --tool-call-parser gemma4 \
                 "${EXTRA_FLAGS[@]}" \
                 > "${VLLM_LOG}" 2>&1 < /dev/null &
             echo $! > "${VLLM_PID}"

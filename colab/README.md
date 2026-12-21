@@ -1,6 +1,6 @@
 # Google Colab & Cloud GPU Launchers
 
-Run **openBatarangs** on a Google Colab GPU (or any Linux NVIDIA GPU) with a single command. Every script detects your GPU VRAM and compute capability, installs `openbatrangs` and `vLLM`, starts a detached vLLM server with prefix caching and native tool/reasoning parsers, and drops you straight into the terminal UI.
+Run **openBatarangs** on a Google Colab GPU (or any Linux NVIDIA GPU) with a single command. Every script detects your GPU VRAM and compute capability, installs `openbatrangs` and `vLLM`, starts a detached vLLM server with prefix caching and the reasoning parser (tool calling uses openBatarangs' native LL(1) `<calls>` grammar with no server-side tool parser required), and drops you straight into the terminal UI.
 
 ## Quick Start (Colab Terminal)
 

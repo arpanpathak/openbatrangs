@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Universal one-command vLLM Google Colab launcher for openBatarangs + Gemma 4.
-# Uses native vLLM (prefix caching + chunked prefill + Gemma 4 tool/reasoning
-# parsers) on EVERY Colab GPU (zero Ollama, no A100 luck required):
+# Uses native vLLM (prefix caching + chunked prefill + Gemma 4 reasoning
+# parser; tool calls use openBatarangs' native LL(1) <calls> grammar) on EVERY Colab GPU:
 #   - G4 (96 GB, Blackwell)     -> nvidia/Gemma-4-31B-IT-NVFP4 + MTP 3-tok draft (262K ctx)
 #   - A100 / H100 (80 GB)       -> google/gemma-4-31B-it (FP8, 31 GB) + MTP draft (262K ctx)
 #   - A100 (40 GB) / A6000 48GB -> google/gemma-4-31B-it-qat-w4a16-ct (21.7 GiB QAT) + MTP (64K ctx)
@@ -137,8 +137,6 @@ setup_vllm() {
                 --enable-chunked-prefill \
                 --enable-prefix-caching \
                 --reasoning-parser gemma4 \
-                --enable-auto-tool-choice \
-                --tool-call-parser gemma4 \
                 "${EXTRA_FLAGS[@]}" \
                 > "${VLLM_LOG}" 2>&1 < /dev/null &
             echo $! > "${VLLM_PID}"

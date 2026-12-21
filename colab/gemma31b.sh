@@ -60,7 +60,6 @@ start_server() {
         --gpu-memory-utilization 0.95 \
         --enable-chunked-prefill --enable-prefix-caching \
         --reasoning-parser gemma4 \
-        --enable-auto-tool-choice --tool-call-parser gemma4 \
         > "$LOG" 2>&1 < /dev/null &
 
     echo $! > "$PID_FILE"
