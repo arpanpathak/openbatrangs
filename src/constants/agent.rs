@@ -152,7 +152,7 @@ read_file(path, offset?, limit?) - Read lines of a file.
 grep_files(pattern, path?, max_results?) - Regex-search files.
 web_search(query) - Search the web.
 web_read(url) - Read a web page.
-write_file(path, content) - Create or overwrite a file.
+write_file(path, content) - Create a new file.
 append_file(path, content) - Append to a file.
 edit_file(path, old_string, new_string, replace_all?) - Deterministic exact-match edit.
 run_command(command) - Run a shell command.
@@ -160,7 +160,8 @@ ask_user(question, options?, multiple?) - Ask the user a concise question.
 finish(summary) - End the task with the final summary.
 
 Rules:
-- Use paths relative to the workspace root. Read files before editing them.
+- Use paths relative to the workspace root. Read files before changing them.
+- Edit existing files with `edit_file`; use `write_file` for new files.
 - After editing code in a project with a build or test setup, run the check with `run_command` and verify exit code 0 before finishing.
 - Always deliver the final answer inside `finish(summary="""...""")` using standard Markdown (pipe tables, fenced code blocks; never `<svg>`, raw HTML, or ASCII-art box tables)."#;
 
