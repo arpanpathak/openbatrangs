@@ -623,9 +623,15 @@ impl App {
     /// - `client`: client used to fetch the installed or served models.
     pub(super) async fn refresh_model_info(&mut self, client: &OllamaClient) {
         let tags = client.tags().await.unwrap_or_default();
+
+        self.apply_model_info(client.is_openai(), &tags);
+    }
+
+    /// Apply a fetched model list to the current client state.
+    fn apply_model_info(&mut self, is_openai: bool, tags: &[OllamaModel]) {
         let first_served = tags
             .first()
-            .filter(|_model| client.is_openai())
+            .filter(|_model| is_openai)
             .map(|model| model.name.clone());
 
         self.model = self.model.take().or(first_served);
@@ -637,6 +643,13 @@ impl App {
             .find(|model| Some(model.name.as_str()) == selected)
         {
             self.model_info = Some(model_summary(model));
+        }
+    }
+
+    /// Apply a background model list when it belongs to the current server.
+    fn on_models_loaded(&mut self, server_url: String, is_openai: bool, models: Vec<OllamaModel>) {
+        if self.server_url == server_url {
+            self.apply_model_info(is_openai, &models);
         }
     }
 
@@ -775,6 +788,11 @@ impl App {
             UiEvent::Done(result) => self.on_done(result, client, tx),
             UiEvent::PullDone { name, result } => self.on_pull_done(&name, result, client, tx),
             UiEvent::SetupDone(result) => self.on_setup_done(result, client, tx),
+            UiEvent::ModelsLoaded {
+                server_url,
+                is_openai,
+                models,
+            } => self.on_models_loaded(server_url, is_openai, models),
             UiEvent::ConfirmRequest { prompt, response } => {
                 self.on_confirm_request(prompt, response)
             }
@@ -840,10 +858,8 @@ impl App {
             AgentEvent::StepLimitReached { max_steps } => self.on_step_limit(*max_steps),
             AgentEvent::Finished { answer, .. } => self.reply = answer.clone(),
             AgentEvent::Context(context) => self.context = Some(*context),
-            AgentEvent::StepStarted { .. }
-            | AgentEvent::TextEnded(_)
-            | AgentEvent::ToolResult { .. }
-            | AgentEvent::Notice(_) => {}
+            AgentEvent::StepStarted { .. } => self.last_action.clear(),
+            AgentEvent::TextEnded(_) | AgentEvent::ToolResult { .. } | AgentEvent::Notice(_) => {}
         }
 
         self.transcript.apply(event);
@@ -1088,7 +1104,7 @@ impl App {
         match self.key_target(&key) {
             KeyTarget::Ignored => {}
             KeyTarget::Confirmation => self.handle_confirmation_key(key, client, tx),
-            KeyTarget::Picker => self.handle_picker_key(key, client).await,
+            KeyTarget::Picker => self.handle_picker_key(key, client, tx).await,
             KeyTarget::Settings => self.handle_settings_key(key),
             KeyTarget::Choice => self.handle_choice_key(key, client, tx).await,
             KeyTarget::Input => self.handle_input_key(key, client, tx).await,
@@ -1614,11 +1630,16 @@ impl App {
     ///
     /// - `key`: the key event to process.
     /// - `client`: Ollama client for refreshing model info after selection.
-    async fn handle_picker_key(&mut self, key: KeyEvent, client: &OllamaClient) {
+    async fn handle_picker_key(
+        &mut self,
+        key: KeyEvent,
+        client: &OllamaClient,
+        tx: &mpsc::UnboundedSender<UiEvent>,
+    ) {
         match picker_key(&key) {
             PickerKey::Up => self.update_picker(PickerState::select_previous),
             PickerKey::Down => self.update_picker(PickerState::select_next),
-            PickerKey::Choose => self.choose_highlighted(client).await,
+            PickerKey::Choose => self.choose_highlighted(client, tx).await,
             PickerKey::Close => self.close_modal(),
             PickerKey::Ignore => {}
         }
@@ -1633,7 +1654,11 @@ impl App {
 
     /// Close the picker and act on the row it highlighted: switch to that
     /// model, or choose that provider.
-    async fn choose_highlighted(&mut self, client: &OllamaClient) {
+    async fn choose_highlighted(
+        &mut self,
+        client: &OllamaClient,
+        tx: &mpsc::UnboundedSender<UiEvent>,
+    ) {
         let picker = match self.modal.take() {
             Some(ActiveModal::Picker(picker)) => picker,
             other => {
@@ -1645,7 +1670,7 @@ impl App {
 
         match picker.purpose {
             PickerPurpose::Model => self.activate_row(client, &picker.rows, selected).await,
-            PickerPurpose::Provider(choices) => self.choose_provider(choices, selected).await,
+            PickerPurpose::Provider(choices) => self.choose_provider(choices, selected, tx),
         }
     }
 
@@ -1694,7 +1719,7 @@ impl App {
         let submitted = self.take_input();
 
         if let Some(step) = self.provider_form.take() {
-            self.answer_provider_form(step, submitted).await;
+            self.answer_provider_form(step, submitted, tx);
             return;
         }
 
@@ -1975,10 +2000,15 @@ fn send_answer(pending: PendingConfirmation, answer: bool) {
 }
 
 /// Status line shown while a tool call's arguments are streaming from the
-/// model, e.g. `drafting write_file (4.2 KB)`. Pure ASCII avoids wide-emoji
-/// cursor drift in browser `tmux` terminals.
+/// model: `drafting write_file (4.2 KB)` for file-writing tools, `calling
+/// read_file` for everything else. Pure ASCII avoids wide-emoji cursor drift
+/// in browser `tmux` terminals.
 fn format_drafting_action(name: &str, bytes: usize) -> String {
     let label = if name.is_empty() { "tool call" } else { name };
+
+    if !matches!(label, "write_file" | "append_file" | "edit_file") {
+        return format!("calling {label}");
+    }
 
     if bytes < BYTES_PER_KIBIBYTE {
         return format!("drafting {label} ({bytes} B)");
@@ -2743,7 +2773,8 @@ mod tests {
         let mut app = test_app();
         app.open_picker(vec!["qwen2.5-coder:7b".to_string()]);
         let key = event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        app.handle_picker_key(key, &client).await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.handle_picker_key(key, &client, &tx).await;
         assert!(!app.is_showing_picker());
         assert!(
             app.model.is_none(),
@@ -3269,7 +3300,8 @@ mod tests {
         let mut app = test_app();
         app.open_settings();
 
-        app.choose_highlighted(&client).await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.choose_highlighted(&client, &tx).await;
 
         assert!(matches!(app.modal, Some(ActiveModal::Settings(_))));
         assert!(app.model.is_none());
@@ -4225,5 +4257,13 @@ mod model_summary_tests {
 
         assert_eq!(app.last_action, "drafting write_file (2.5 KB)");
         assert_eq!(app.stream_chars, 120);
+
+        app.on_agent_event(AgentEvent::ToolCallProgress {
+            name: "read_file".to_string(),
+            bytes: 80,
+            delta_chars: 4,
+        });
+
+        assert_eq!(app.last_action, "calling read_file");
     }
 }
