@@ -105,7 +105,7 @@ impl ResponsePrinter {
         match delta {
             Delta::Thinking(text) => self.reason(&text, reporter),
             Delta::Content(text) => self.content(&text, reporter),
-            Delta::ToolCalls(..) | Delta::Cut => {}
+            Delta::ToolCalls(..) | Delta::Cut | Delta::Repeat => {}
         }
     }
 

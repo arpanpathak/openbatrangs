@@ -110,6 +110,9 @@ pub enum Delta {
     /// The server stopped the reply at its `max_tokens` limit
     /// (`finish_reason: "length"`), so the last text or tool call is cut off.
     Cut,
+    /// The server stopped the reply because it detected a repetition loop
+    /// (`"cut": "repeat"`).
+    Repeat,
 }
 
 /// One incremental tool-call chunk from a streamed OpenAI reply.

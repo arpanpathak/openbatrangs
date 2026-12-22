@@ -88,6 +88,21 @@ impl Reply {
 
         reply
     }
+
+    /// A streamed reply of `deltas` stopped by Thor's repeat guard:
+    /// its last event carries `"finish_reason": "length"` and `"cut": "repeat"`.
+    pub(super) fn openai_stream_repeat(deltas: &[Value]) -> Self {
+        let mut reply = Self::openai_stream(deltas);
+        let cut = json!({
+            "choices": [{ "delta": {}, "finish_reason": "length" }],
+            "cut": "repeat",
+        });
+        reply.body = reply
+            .body
+            .replace("data: [DONE]", &format!("data: {cut}\n\ndata: [DONE]"));
+
+        reply
+    }
 }
 
 /// An OpenAI delta carrying reply text.
@@ -144,18 +159,31 @@ async fn answer_in_order(listener: TcpListener, replies: Vec<Reply>) -> Result<V
 }
 
 /// Accept one connection, read the whole request, send `reply`, and return
-/// the request body.
+/// the request body. Unrelated `/tokenize` probes receive 404 without
+/// consuming `reply`.
 async fn serve_one(listener: &TcpListener, reply: &Reply) -> Result<String> {
-    let (socket, _peer) = listener.accept().await?;
-    let mut reader = BufReader::new(socket);
+    loop {
+        let (socket, _peer) = listener.accept().await?;
+        let mut reader = BufReader::new(socket);
 
-    let head = read_head(&mut reader).await;
-    let mut body = vec![0; content_length(&head)];
-    reader.read_exact(&mut body).await?;
+        let head = read_head(&mut reader).await;
+        let mut body = vec![0; content_length(&head)];
+        reader.read_exact(&mut body).await?;
 
-    write_reply(reader.into_inner(), reply).await?;
+        if head.starts_with("POST /tokenize ") {
+            let not_found = Reply {
+                status: "404 Not Found",
+                content_type: "text/plain",
+                body: "not found".to_string(),
+            };
+            write_reply(reader.into_inner(), &not_found).await?;
+            continue;
+        }
 
-    Ok(String::from_utf8(body)?)
+        write_reply(reader.into_inner(), reply).await?;
+
+        return Ok(String::from_utf8(body)?);
+    }
 }
 
 /// The request line and headers, read up to the blank line that ends them.

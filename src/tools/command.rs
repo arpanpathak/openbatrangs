@@ -301,7 +301,40 @@ fn create_sandbox_dirs(root: &Path) {
         // use it, and their output shows the error to the model.
         std::fs::create_dir_all(&directory).ok();
     }
+    link_host_ssh_dir(root);
 }
+
+/// Expose the real user's `~/.ssh` directory inside `<workspace>/.agent/home`
+/// via a symlink so `ls ~/.ssh` and `ssh -i ~/.ssh/...` resolve keys cleanly
+/// inside `run_command`. Under macOS Seatbelt and Linux Bubblewrap, writes
+/// through the symlink to the real `~/.ssh` remain denied because the OS
+/// sandbox enforces canonical target paths.
+#[cfg(unix)]
+fn link_host_ssh_dir(root: &Path) {
+    let Some(host_home) = std::env::var_os("HOME").map(PathBuf::from) else {
+        return;
+    };
+    let host_ssh = host_home.join(".ssh");
+    if !host_ssh.is_dir() {
+        return;
+    }
+
+    let Some((_, sandbox_home)) = agent_sandbox_env(root)
+        .into_iter()
+        .find(|(variable, _)| *variable == "HOME")
+    else {
+        return;
+    };
+    let sandbox_ssh = sandbox_home.join(".ssh");
+    if host_ssh == sandbox_ssh || std::fs::symlink_metadata(&sandbox_ssh).is_ok() {
+        return;
+    }
+
+    std::os::unix::fs::symlink(host_ssh, sandbox_ssh).ok();
+}
+
+#[cfg(not(unix))]
+fn link_host_ssh_dir(_root: &Path) {}
 
 /// Environment overrides that keep agent commands inside the workspace.
 ///
@@ -726,6 +759,38 @@ mod tests {
         let output = run_command(&root, "echo plain", 5, Sandbox::Off).await?;
 
         assert!(output.contains("plain"));
+
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sandbox_exposes_host_ssh_read_only_for_run_command() -> Result<()> {
+        let Some(host_home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return Ok(());
+        };
+        if !host_home.join(".ssh").is_dir() {
+            return Ok(());
+        }
+
+        let sandbox = available_sandbox();
+        let root = temp_dir();
+        let output = run_command(
+            &root,
+            "test -d ~/.ssh && echo SSH_VISIBLE; touch ~/.ssh/.ob_sandbox_write_probe 2>&1 && echo WRITE_OK || echo WRITE_BLOCKED",
+            5,
+            sandbox,
+        )
+        .await?;
+
+        assert!(output.contains("SSH_VISIBLE"), "{output}");
+        if sandbox.is_active() {
+            assert!(output.contains("WRITE_BLOCKED"), "{output}");
+            assert!(!host_home.join(".ssh/.ob_sandbox_write_probe").exists());
+        } else {
+            fs::remove_file(host_home.join(".ssh/.ob_sandbox_write_probe")).ok();
+        }
 
         fs::remove_dir_all(root)?;
         Ok(())

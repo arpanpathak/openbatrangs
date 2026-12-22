@@ -365,6 +365,9 @@ pub(super) struct App {
     pub(super) stream_chars: u64,
     /// Timestamp of the first chunk in the current streaming response.
     pub(super) stream_started_at: Option<Instant>,
+    /// When the current step started waiting for the server's first token;
+    /// cleared as soon as any streamed chunk or tool event arrives.
+    pub(super) step_waiting_since: Option<Instant>,
     /// Estimated tokens per second based on streaming character rate.
     pub(super) tokens_per_sec: f64,
     /// How full the context window was at the last agent step, or `None`
@@ -477,6 +480,7 @@ impl App {
             server_feed: None,
             stream_chars: 0,
             stream_started_at: None,
+            step_waiting_since: None,
             tokens_per_sec: 0.0,
             context: None,
             current_task: None,
@@ -756,6 +760,7 @@ impl App {
     fn reset_stream_metrics(&mut self) {
         self.stream_chars = 0;
         self.stream_started_at = None;
+        self.step_waiting_since = Some(Instant::now());
         self.tokens_per_sec = 0.0;
         self.rate_window_chars = 0;
         self.rate_window_start = None;
@@ -839,13 +844,20 @@ impl App {
             AgentEvent::Text {
                 kind: TextKind::Answer,
                 text,
-            } => self.on_answer_text(text),
-            AgentEvent::Text { text, .. } => self.measure_text(text),
+            } => {
+                self.step_waiting_since = None;
+                self.on_answer_text(text);
+            }
+            AgentEvent::Text { text, .. } => {
+                self.step_waiting_since = None;
+                self.measure_text(text);
+            }
             AgentEvent::ToolCallProgress {
                 name,
                 bytes,
                 delta_chars,
             } => {
+                self.step_waiting_since = None;
                 if *delta_chars > 0 {
                     self.measure_chars(*delta_chars as u64);
                 }
@@ -853,12 +865,27 @@ impl App {
             }
             AgentEvent::ToolCall {
                 name, arguments, ..
-            } => self.last_action = describe_call(name, arguments),
-            AgentEvent::AskUser { question } => self.on_question(question),
-            AgentEvent::StepLimitReached { max_steps } => self.on_step_limit(*max_steps),
-            AgentEvent::Finished { answer, .. } => self.reply = answer.clone(),
+            } => {
+                self.step_waiting_since = None;
+                self.last_action = describe_call(name, arguments);
+            }
+            AgentEvent::AskUser { question } => {
+                self.step_waiting_since = None;
+                self.on_question(question);
+            }
+            AgentEvent::StepLimitReached { max_steps } => {
+                self.step_waiting_since = None;
+                self.on_step_limit(*max_steps);
+            }
+            AgentEvent::Finished { answer, .. } => {
+                self.step_waiting_since = None;
+                self.reply = answer.clone();
+            }
             AgentEvent::Context(context) => self.context = Some(*context),
-            AgentEvent::StepStarted { .. } => self.last_action.clear(),
+            AgentEvent::StepStarted { .. } => {
+                self.last_action.clear();
+                self.step_waiting_since = Some(Instant::now());
+            }
             AgentEvent::TextEnded(_) | AgentEvent::ToolResult { .. } | AgentEvent::Notice(_) => {}
         }
 
@@ -958,6 +985,7 @@ impl App {
 
         self.is_running = false;
         self.last_action.clear();
+        self.step_waiting_since = None;
         self.start_next_queued_task(client, tx);
     }
 

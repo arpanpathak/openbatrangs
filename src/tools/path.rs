@@ -28,6 +28,13 @@ use std::path::{Component, Path, PathBuf};
 /// The joined `PathBuf`, or an error if the path is outside the workspace or
 /// contains `..`.
 pub(super) fn resolve_in_root(root: &Path, path: &str) -> Result<PathBuf> {
+    if path == "~" || path.starts_with("~/") {
+        bail!(
+            "tilde path '{path}' is outside the workspace; file tools only access \
+             workspace-relative paths (use run_command for host paths such as ~/.ssh)"
+        );
+    }
+
     let relative = workspace_relative(root, Path::new(path))?;
 
     refuse_parent_dirs(relative)?;
@@ -120,6 +127,17 @@ mod tests {
     fn rejects_absolute_paths() {
         let root = Path::new("/tmp/project");
         assert!(resolve_in_root(root, "/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn rejects_tilde_paths_with_clear_workspace_guidance() {
+        let root = Path::new("/tmp/project");
+        let err = resolve_in_root(root, "~/.ssh/thor_key").unwrap_err();
+        let msg = format!("{err:#}");
+
+        assert!(msg.contains("outside the workspace"), "{msg}");
+        assert!(msg.contains("run_command"), "{msg}");
+        assert!(resolve_in_root(root, "~").is_err());
     }
 
     #[test]

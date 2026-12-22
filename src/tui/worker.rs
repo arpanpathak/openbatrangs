@@ -335,7 +335,8 @@ async fn run_chat_worker(
 ) -> Result<()> {
     let selected = select_model(&client, &model_slot, &prefs, &tx).await?;
     let model_context = resolve_model_context(&client, &selected.name).await?;
-    let num_ctx = effective_context(model_context, config.max_ctx);
+    let context_cap = config.max_ctx.or(client.default_context_cap());
+    let num_ctx = effective_context(model_context, context_cap);
     let sampling = Sampling::for_model(&selected.name, config.temperature);
     let request = ChatRequest {
         think: Some(config.think),
@@ -424,11 +425,15 @@ fn forward_delta(delta: Delta, has_noted_thinking: &mut bool, tx: &mpsc::Unbound
         Delta::Thinking(_reasoning) => note_thinking(has_noted_thinking, tx),
         Delta::ToolCalls(_calls) => {}
         Delta::Cut => send_event(tx, UiEvent::Log(CUT_REPLY_LOG.to_string())),
+        Delta::Repeat => send_event(tx, UiEvent::Log(REPEAT_REPLY_LOG.to_string())),
     }
 }
 
 /// Logged when the server cut a chat reply off at the output limit.
 const CUT_REPLY_LOG: &str = "⚠️  The reply reached the output limit and was cut off.";
+
+/// Logged when the server stopped a chat reply due to repetition.
+const REPEAT_REPLY_LOG: &str = "⚠️  The reply kept repeating the same text and was stopped.";
 
 /// An answer-text event carrying `text`.
 fn answer_text(text: String) -> AgentEvent {

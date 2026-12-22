@@ -139,13 +139,17 @@ fn shrink_task_if_needed(compacted: &mut [ChatMessage], budget: usize) {
     compacted[1].content = truncate_chars(&compacted[1].content, task_budget);
 }
 
-/// Number of prompt characters that leave room for [`MIN_OUTPUT_TOKENS`] output.
-pub(crate) fn max_prompt_chars(num_ctx: u64) -> usize {
-    let budget_tokens = num_ctx
+/// Maximum prompt tokens that leave room for [`MIN_OUTPUT_TOKENS`] output.
+pub(crate) fn max_prompt_tokens(num_ctx: u64) -> u64 {
+    num_ctx
         .saturating_sub(MIN_OUTPUT_TOKENS)
         .saturating_sub(CONTEXT_RESERVE_TOKENS)
-        .max(256);
-    (budget_tokens as f64 * CHARS_PER_TOKEN) as usize
+        .max(256)
+}
+
+/// Number of prompt characters that leave room for [`MIN_OUTPUT_TOKENS`] output.
+pub(crate) fn max_prompt_chars(num_ctx: u64) -> usize {
+    (max_prompt_tokens(num_ctx) as f64 * CHARS_PER_TOKEN) as usize
 }
 
 /// One-line summaries of older history.
@@ -348,11 +352,17 @@ fn truncate_message(mut message: ChatMessage, max_chars: usize) -> ChatMessage {
 /// The context use of a prompt of `prompt_chars` characters in a window of
 /// `num_ctx` tokens; compaction starts at [`max_prompt_chars`].
 pub(crate) fn context_use(prompt_chars: usize, num_ctx: u64) -> ContextUse {
-    let tokens = |chars: usize| (chars as f64 / CHARS_PER_TOKEN).ceil() as u64;
+    let used = (prompt_chars as f64 / CHARS_PER_TOKEN).ceil() as u64;
 
+    context_use_tokens(used, num_ctx)
+}
+
+/// The context use for an exact (or estimated) `used_tokens` count inside a
+/// `num_ctx`-token window.
+pub(crate) fn context_use_tokens(used_tokens: u64, num_ctx: u64) -> ContextUse {
     ContextUse {
-        used: tokens(prompt_chars),
-        compact_at: tokens(max_prompt_chars(num_ctx)),
+        used: used_tokens,
+        compact_at: max_prompt_tokens(num_ctx),
         window: num_ctx,
     }
 }

@@ -29,8 +29,11 @@ pub const MAX_RECENT_MESSAGE_CHARS: usize = 6_000;
 /// Maximum characters in the automatically compacted older-context note.
 pub const COMPACT_NOTE_MAX_CHARS: usize = 3_000;
 
-/// Rough characters-per-token heuristic used for prompt budgeting.
-pub const CHARS_PER_TOKEN: f64 = 4.0;
+/// Conservative characters-per-token fallback used for prompt budgeting when
+/// the server does not expose a `/tokenize` endpoint. Code, JSON, HTML, and
+/// SVG tokenize near 1.7–2.2 chars/token on Gemma/Tigress tokenizers, so 2.0
+/// avoids overrunning the model's context window.
+pub const CHARS_PER_TOKEN: f64 = 2.0;
 
 /// Minimum output tokens reserved for a model response.
 pub const MIN_OUTPUT_TOKENS: u64 = 1_024;
@@ -160,6 +163,7 @@ ask_user(question, options?, multiple?) - Ask the user a concise question.
 finish(summary) - End the task with the final summary.
 
 Rules:
+- If the request is a general question, explanation, or example that needs no workspace inspection or change, answer directly with one `finish(summary="""...""")` call and do not read files.
 - Use paths relative to the workspace root. Read files before changing them.
 - Edit existing files with `edit_file`; use `write_file` for new files.
 - After editing code in a project with a build or test setup, run the check with `run_command` and verify exit code 0 before finishing.

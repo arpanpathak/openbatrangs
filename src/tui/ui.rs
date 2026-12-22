@@ -440,12 +440,17 @@ fn status_text(app: &App) -> String {
     }
 }
 
+/// Seconds of silence before the status bar switches from `thinking...` to a
+/// live first-token wait timer.
+const FIRST_TOKEN_WAIT_SECS: u64 = 3;
+
+/// Seconds of silence before the wait timer warns that the server may be
+/// prefilling a large prompt or stalled.
+const FIRST_TOKEN_WARN_SECS: u64 = 30;
+
 /// Status while a task runs: spinner, status, mode, and the current action.
 fn running_status(app: &App) -> String {
-    let action = match app.last_action.is_empty() {
-        true => "thinking...",
-        false => app.last_action.as_str(),
-    };
+    let action = running_action(app);
 
     format!(
         "{} {}{} — {action}",
@@ -453,6 +458,31 @@ fn running_status(app: &App) -> String {
         app.status,
         mode_suffix(app.run_config.mode)
     )
+}
+
+/// Active action label: explicit tool/drafting action when present, else a
+/// live first-token wait indicator once silence lasts [`FIRST_TOKEN_WAIT_SECS`],
+/// else `"thinking..."`.
+fn running_action(app: &App) -> std::borrow::Cow<'_, str> {
+    if !app.last_action.is_empty() {
+        return std::borrow::Cow::Borrowed(app.last_action.as_str());
+    }
+
+    let Some(secs) = app
+        .step_waiting_since
+        .map(|since| since.elapsed().as_secs())
+        .filter(|&secs| secs >= FIRST_TOKEN_WAIT_SECS)
+    else {
+        return std::borrow::Cow::Borrowed("thinking...");
+    };
+
+    if secs >= FIRST_TOKEN_WARN_SECS {
+        return std::borrow::Cow::Owned(format!(
+            "waiting for first token ({secs}s — server prefilling or silent; Ctrl+C to cancel)"
+        ));
+    }
+
+    std::borrow::Cow::Owned(format!("waiting for first token ({secs}s)..."))
 }
 
 /// Status while idle with tasks waiting in the queue.
@@ -1543,5 +1573,26 @@ vllm:kv_cache_usage_perc{engine=\"0\"} 0.34
         );
         assert!(panel[2].contains("RAM free"));
         Ok(())
+    }
+
+    #[test]
+    fn running_status_shows_first_token_wait_timer_and_stall_warning() {
+        use std::time::{Duration, Instant};
+
+        let mut app = app_with_server("http://thor:8079/v1", None);
+        app.is_running = true;
+        app.status = "running".to_string();
+
+        app.step_waiting_since = Instant::now().checked_sub(Duration::from_secs(5));
+        let waiting = status_text(&app);
+        assert!(waiting.contains("waiting for first token ("), "{waiting}");
+        assert!(!waiting.contains("Ctrl+C to cancel"), "{waiting}");
+
+        app.step_waiting_since = Instant::now().checked_sub(Duration::from_secs(35));
+        let stalled = status_text(&app);
+        assert!(
+            stalled.contains("server prefilling or silent; Ctrl+C to cancel"),
+            "{stalled}"
+        );
     }
 }
