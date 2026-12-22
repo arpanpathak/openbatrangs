@@ -1595,4 +1595,64 @@ vllm:kv_cache_usage_perc{engine=\"0\"} 0.34
             "{stalled}"
         );
     }
+
+    #[test]
+    fn streamed_answer_followed_by_finished_renders_once_and_wraps_whole_words()
+    -> anyhow::Result<()> {
+        use crate::agent::{AgentEvent, LoopKind, TextKind};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let answer = "Metal Shading Language compiles the algebraic expression IR identically across every vendor compiler.";
+        let mut app = app_with_server("http://thor:8079/v1", None);
+        app.transcript.apply(AgentEvent::StepStarted {
+            step: 1,
+            max_steps: Some(4),
+            model: "tigress_cub".to_string(),
+            loop_kind: LoopKind::Native,
+        });
+        app.transcript.apply(AgentEvent::Text {
+            kind: TextKind::Answer,
+            text: answer.to_string(),
+        });
+        app.transcript.apply(AgentEvent::Finished {
+            answer: answer.to_string(),
+            answer_was_streamed: true,
+            changed_files: Vec::new(),
+        });
+
+        for width in [40u16, 60, 80] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 24))?;
+            terminal.draw(|frame| ui(frame, &mut app))?;
+            let buffer = terminal.backend().buffer();
+            let screen: Vec<String> = (0..24)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect();
+            let joined = screen.join("\n");
+
+            assert_eq!(
+                joined.matches("algebraic").count(),
+                1,
+                "answer must render once at width={width}:\n{joined}"
+            );
+            for whole_word in [
+                "Language",
+                "compiles",
+                "algebraic",
+                "identically",
+                "compiler.",
+            ] {
+                assert!(
+                    joined.contains(whole_word),
+                    "word {whole_word:?} was split mid-word at width={width}:\n{joined}"
+                );
+            }
+        }
+
+        Ok(())
+    }
 }
