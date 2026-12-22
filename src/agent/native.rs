@@ -18,7 +18,8 @@
 
 use super::Question;
 use super::calls_grammar::{
-    CALLS_CLOSE, CALLS_OPEN, has_calls_marker, has_unwrapped_tool_call, parse_calls_blocks,
+    CALLS_CLOSE, CALLS_OPEN, has_calls_marker, has_tool_call_outside_calls_block,
+    parse_calls_blocks,
 };
 use super::context::{
     context_use, context_use_tokens, max_prompt_chars, max_prompt_tokens, truncate_chars,
@@ -883,9 +884,9 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         // After a reply cut off at the output limit, the retry spends the
         // whole budget on the answer instead of thinking first.
         let think = self.think && self.cut_retries == 0;
-        let (wire_messages, prompt_tokens, is_exact) = self.prepare_wire_messages().await;
+        let (rendered, prompt_tokens, is_exact) = self.prepare_request_messages().await;
         let max_tokens = reply_max_tokens_for_prompt(prompt_tokens, self.num_ctx, is_exact);
-        let mut body = request_body_with_messages(self.model, wire_messages, max_tokens, think);
+        let mut body = request_body_with_messages(self.model, rendered, max_tokens, think);
         Sampling::for_model(self.model, self.config.temperature).write_to(&mut body);
 
         let turn = stream_turn(self.client, body, self.reporter, self.config.show_thinking)
@@ -895,41 +896,47 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         Ok(state_after_turn(turn))
     }
 
-    /// Render the wire messages and, when approaching either the prompt limit
-    /// or `num_ctx - MAX_OUTPUT_TOKENS` on a server exposing `/tokenize`,
-    /// verify the exact token count and re-compact if real tokenization
-    /// exceeds the prompt limit.
-    async fn prepare_wire_messages(&mut self) -> (Vec<Value>, u64, bool) {
-        let mut wire = calls_messages_json(&self.messages);
-        let estimated = estimate_tokens_from_chars(wire_message_chars(&wire));
+    /// Format the conversation for the request and, when approaching the
+    /// context limit on a server with `/tokenize`, count exact prompt tokens
+    /// and shrink the conversation if it exceeds the prompt limit.
+    async fn prepare_request_messages(&mut self) -> (Vec<Value>, u64, bool) {
+        let rendered = calls_messages_json(&self.messages);
+        let estimated = estimate_tokens_from_chars(rendered_message_chars(&rendered));
         let limit = max_prompt_tokens(self.num_ctx);
-        let touches_ceiling = estimated + MAX_OUTPUT_TOKENS + CONTEXT_RESERVE_TOKENS > self.num_ctx;
 
-        if estimated < limit * 3 / 4 && !touches_ceiling {
-            return (wire, estimated, false);
+        if !needs_exact_token_count(estimated, limit, self.num_ctx) {
+            return (rendered, estimated, false);
         }
 
-        let Some(mut exact) = self.client.count_prompt_tokens(self.model, &wire).await else {
-            return (wire, estimated, false);
+        let Some(exact) = self.client.count_prompt_tokens(self.model, &rendered).await else {
+            return (rendered, estimated, false);
         };
 
-        if exact > limit {
-            let current_chars = total_chars(&self.messages);
-            let tightened =
-                ((current_chars as u128 * limit as u128) / exact.max(1) as u128) as usize * 9 / 10;
-            fit_to_budget(&mut self.messages, tightened.max(256));
-            wire = calls_messages_json(&self.messages);
-            exact = self
-                .client
-                .count_prompt_tokens(self.model, &wire)
-                .await
-                .unwrap_or_else(|| estimate_tokens_from_chars(wire_message_chars(&wire)));
-        }
-
+        let (rendered, exact) = match exact > limit {
+            true => self.shrink_to_token_limit(exact, limit).await,
+            false => (rendered, exact),
+        };
         self.reporter
             .report(AgentEvent::Context(context_use_tokens(exact, self.num_ctx)));
 
-        (wire, exact, true)
+        (rendered, exact, true)
+    }
+
+    /// Lower the character budget proportionally when `/tokenize` reports
+    /// `exact > limit`, compact messages, and recount the formatted messages.
+    async fn shrink_to_token_limit(&mut self, exact: u64, limit: u64) -> (Vec<Value>, u64) {
+        let current_chars = total_chars(&self.messages) as u128;
+        let tightened = ((current_chars * limit as u128) / exact.max(1) as u128) as usize * 9 / 10;
+
+        fit_to_budget(&mut self.messages, tightened.max(256));
+        let rendered = calls_messages_json(&self.messages);
+        let recounted = self
+            .client
+            .count_prompt_tokens(self.model, &rendered)
+            .await
+            .unwrap_or_else(|| estimate_tokens_from_chars(rendered_message_chars(&rendered)));
+
+        (rendered, recounted)
     }
 
     /// Run tool calls the model wrote as text; otherwise the text is the
@@ -1351,12 +1358,19 @@ fn announces_work(text: &str) -> bool {
     PROMISE_PHRASES.iter().any(|phrase| lower.contains(phrase))
 }
 
+/// Whether `estimated` is close enough to `limit` or `num_ctx - MAX_OUTPUT_TOKENS`
+/// that an exact `/tokenize` count is required before sending.
+fn needs_exact_token_count(estimated: u64, limit: u64, num_ctx: u64) -> bool {
+    estimated >= limit * 3 / 4 || estimated + MAX_OUTPUT_TOKENS + CONTEXT_RESERVE_TOKENS > num_ctx
+}
+
 /// The state for a reply without tool calls: blank text is an empty turn,
-/// text with a tool-call marker or unwrapped/hallucinated-tag call is a broken
-/// call, and other text is the answer.
+/// text with a tool-call marker or tool calls outside `<calls>...</calls>` is
+/// a broken call, and other text is the answer.
 fn state_for_text(text: String) -> State {
-    let has_marker =
-        has_calls_marker(&text) || has_raw_call_marker(&text) || has_unwrapped_tool_call(&text);
+    let has_marker = has_calls_marker(&text)
+        || has_raw_call_marker(&text)
+        || has_tool_call_outside_calls_block(&text);
 
     match (text.trim().is_empty(), has_marker) {
         (true, _) => State::EmptyTurn,
@@ -1708,25 +1722,25 @@ fn parse_arguments(raw: &str) -> Value {
 /// tool results as `<results>...</results>` user messages.
 #[cfg(test)]
 fn request_body(model: &str, messages: &[Message], num_ctx: u64, think: bool) -> Value {
-    let wire = calls_messages_json(messages);
+    let rendered = calls_messages_json(messages);
     let prompt_tokens =
-        estimate_tokens_from_chars(wire_message_chars(&wire).max(total_chars(messages)));
+        estimate_tokens_from_chars(rendered_message_chars(&rendered).max(total_chars(messages)));
     let max_tokens = reply_max_tokens_for_prompt(prompt_tokens, num_ctx, false);
 
-    request_body_with_messages(model, wire, max_tokens, think)
+    request_body_with_messages(model, rendered, max_tokens, think)
 }
 
-/// Build the `/chat/completions` body from pre-rendered wire messages and an
-/// already-computed `max_tokens` limit.
+/// Build the `/chat/completions` body from formatted messages and a computed
+/// `max_tokens` limit.
 fn request_body_with_messages(
     model: &str,
-    wire_messages: Vec<Value>,
+    messages: Vec<Value>,
     max_tokens: u64,
     think: bool,
 ) -> Value {
     json!({
         "model": model,
-        "messages": wire_messages,
+        "messages": messages,
         "max_tokens": max_tokens,
         "stream": true,
         "chat_template_kwargs": { "enable_thinking": think },
@@ -1738,9 +1752,9 @@ fn estimate_tokens_from_chars(chars: usize) -> u64 {
     (chars as f64 / CHARS_PER_TOKEN).ceil() as u64
 }
 
-/// Total character count of rendered wire messages (`content` plus
+/// Total character count of formatted request messages (`content` plus
 /// `reasoning_content`).
-fn wire_message_chars(messages: &[Value]) -> usize {
+fn rendered_message_chars(messages: &[Value]) -> usize {
     messages
         .iter()
         .map(|message| {
@@ -4380,8 +4394,8 @@ mod tests {
         fit_to_budget(&mut messages, budget);
 
         let body = request_body("m", &messages, 32_768, true);
-        let wire_chars = wire_message_chars(body["messages"].as_array().unwrap());
-        let est_tokens = estimate_tokens_from_chars(wire_chars);
+        let rendered_chars = rendered_message_chars(body["messages"].as_array().unwrap());
+        let est_tokens = estimate_tokens_from_chars(rendered_chars);
         let max_tokens = body["max_tokens"].as_u64().unwrap();
 
         assert!(

@@ -426,17 +426,17 @@ fn hallucinated_xml_wrapper_read_file_cont_is_rejected_and_retried() -> Result<(
 }
 
 #[test]
-fn bare_unwrapped_tool_call_is_rejected_and_retried() -> Result<()> {
-    let ws = temp_workspace("bare-call")?;
+fn tool_call_without_calls_wrapper_is_rejected_and_retried() -> Result<()> {
+    let ws = temp_workspace("no-wrapper-call")?;
     fs::write(ws.join("a.txt"), "hello\n")?;
 
-    let bare = "read_file(path=\"a.txt\");";
+    let call = "read_file(path=\"a.txt\");";
     let fixed = "<calls>\nfinish(summary=\"Recovered after retry.\");\n</calls>";
 
     let server = MockOpenAiServer::start(
         262_144,
         TokenizeMode::Unsupported,
-        vec![ScriptedReply::text(bare), ScriptedReply::text(fixed)],
+        vec![ScriptedReply::text(call), ScriptedReply::text(fixed)],
     )?;
 
     let run = run_binary(&server, &ws, 5, "Read a.txt")?;
