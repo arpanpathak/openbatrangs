@@ -85,19 +85,22 @@ pub(super) struct ClipboardProgram {
     pub(super) args: &'static [&'static str],
 }
 
-/// The clipboard program for a local desktop: `wl-copy` under Wayland,
-/// `xclip` under X11, and none over SSH, where the desktop is on another
-/// machine.
+/// The clipboard program for a local desktop: `pbcopy` on macOS, `wl-copy`
+/// under Wayland, `xclip` under X11, and none over SSH, where the desktop is
+/// on another machine.
 pub(super) fn desktop_clipboard(
+    is_macos: bool,
     is_wayland: bool,
     is_x11: bool,
     is_remote: bool,
 ) -> Option<ClipboardProgram> {
-    let (program, args): (&str, &'static [&'static str]) = match (is_remote, is_wayland, is_x11) {
-        (false, true, _) => ("wl-copy", &[]),
-        (false, false, true) => ("xclip", &["-selection", "clipboard"]),
-        (true, _, _) | (false, false, false) => return None,
-    };
+    let (program, args): (&str, &'static [&'static str]) =
+        match (is_remote, is_macos, is_wayland, is_x11) {
+            (false, true, _, _) => ("pbcopy", &[]),
+            (false, false, true, _) => ("wl-copy", &[]),
+            (false, false, false, true) => ("xclip", &["-selection", "clipboard"]),
+            (true, _, _, _) | (false, false, false, false) => return None,
+        };
 
     Some(ClipboardProgram {
         program: program.to_string(),
@@ -311,10 +314,19 @@ mod tests {
     }
 
     #[test]
-    fn the_desktop_clipboard_is_wl_copy_or_xclip_and_none_over_ssh() {
-        let wayland = desktop_clipboard(true, true, false).map(|clipboard| clipboard.program);
-        let x11 = desktop_clipboard(false, true, false);
+    fn the_desktop_clipboard_is_pbcopy_wl_copy_or_xclip_and_none_over_ssh() {
+        let macos = desktop_clipboard(true, false, false, false);
+        let wayland =
+            desktop_clipboard(false, true, true, false).map(|clipboard| clipboard.program);
+        let x11 = desktop_clipboard(false, false, true, false);
 
+        assert_eq!(
+            macos,
+            Some(ClipboardProgram {
+                program: "pbcopy".to_string(),
+                args: &[],
+            })
+        );
         assert_eq!(wayland.as_deref(), Some("wl-copy"));
         assert_eq!(
             x11,
@@ -323,8 +335,9 @@ mod tests {
                 args: &["-selection", "clipboard"],
             })
         );
-        assert_eq!(desktop_clipboard(true, true, true), None);
-        assert_eq!(desktop_clipboard(false, false, false), None);
+        assert_eq!(desktop_clipboard(true, false, false, true), None);
+        assert_eq!(desktop_clipboard(false, true, true, true), None);
+        assert_eq!(desktop_clipboard(false, false, false, false), None);
     }
 
     #[test]
