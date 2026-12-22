@@ -224,6 +224,7 @@ async fn run_app<W: Write>(
     app.server_url = client.base_url.clone();
     app.watch_server(client);
     app.desktop_clipboard = selection::desktop_clipboard(
+        cfg!(target_os = "macos"),
         std::env::var_os("WAYLAND_DISPLAY").is_some(),
         std::env::var_os("DISPLAY").is_some(),
         std::env::var_os("SSH_CONNECTION").is_some(),

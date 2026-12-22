@@ -14,7 +14,7 @@
 
 use super::chat::{code_lines, notice_line};
 use super::markdown::markdown_lines;
-use super::text::{printable_line, spans_width, wrap_spans};
+use super::text::{printable_line, spans_width, wrap_spans, wrap_spans_words};
 use crate::agent::{describe_call, step_number};
 use crate::constants::tui::CHAT_SEPARATOR_LENGTH;
 use ratatui::style::{Color, Modifier, Style};
@@ -398,9 +398,9 @@ impl BlockRows {
         self.parts.push(part);
     }
 
-    /// Add `spans`, wrapped to `width`.
+    /// Add `spans`, wrapped on word boundaries to `width`.
     fn push_wrapped(&mut self, spans: Vec<Span<'static>>, width: usize, part: Part) {
-        for row in wrap_spans(spans, width) {
+        for row in wrap_spans_words(spans, width) {
             self.push_line(Line::from(row), part);
         }
     }
@@ -1285,7 +1285,7 @@ mod tests {
         );
         assert_eq!(
             row_texts(&mut user, 4),
-            ["", "────", "You:", " fix", " it", "plea", "se"]
+            ["", "────", "You:", "fix", "it", "plea", "se"]
         );
         assert_eq!(row_texts(&mut notice, 40), ["⚠️ careful", ""]);
         assert!(!notice.toggle(Part::Header));

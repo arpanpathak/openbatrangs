@@ -494,7 +494,7 @@ impl MarkdownWriter {
         let first_prefix = self.line_prefix(true);
         let rest_prefix = self.line_prefix(false);
 
-        self.push_wrapped(first_prefix, rest_prefix, spans);
+        self.push_wrapped_words(first_prefix, rest_prefix, spans);
     }
 
     /// The prefix of a row: quote bars, list indentation, and the item

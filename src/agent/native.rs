@@ -123,7 +123,9 @@ impl CallOutcome {
 }
 
 /// Promote prose streamed before `<calls>` when `finish` only passed a terse
-/// placeholder such as `"done"` or `"all done"`.
+/// placeholder such as `"done"` or `"all done"`, and mark `was_streamed` when
+/// the `finish` summary repeats the already-streamed prose so the TUI does not
+/// show the same answer twice.
 fn finish_state(summary: String, prose_before_calls: &str) -> State {
     let prose = prose_before_calls.trim();
     if !prose.is_empty() && is_terse_summary(&summary) && prose != summary.trim() {
@@ -133,9 +135,11 @@ fn finish_state(summary: String, prose_before_calls: &str) -> State {
         };
     }
 
+    let was_streamed = !prose.is_empty() && normalize_prose(prose) == normalize_prose(&summary);
+
     State::Finish {
         summary,
-        was_streamed: false,
+        was_streamed,
     }
 }
 
@@ -4483,5 +4487,19 @@ mod tests {
 
         std::fs::remove_dir_all(root)?;
         Ok(())
+    }
+
+    #[test]
+    fn finish_repeating_streamed_prose_marks_was_streamed_to_prevent_duplicate_answer() {
+        let prose = "Yes, the algebraic IR is identical for every vendor.";
+        let state = finish_state(prose.to_string(), prose);
+
+        assert!(matches!(
+            state,
+            State::Finish {
+                was_streamed: true,
+                ..
+            }
+        ));
     }
 }
