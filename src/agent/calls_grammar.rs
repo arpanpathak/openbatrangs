@@ -32,6 +32,77 @@ pub(super) fn has_calls_marker(text: &str) -> bool {
     text.contains(CALLS_OPEN) || text.contains(CALLS_CLOSE)
 }
 
+/// Whether `text` holds valid LL(1) tool invocation(s) outside a `<calls>`
+/// block: either wrapped in an invented XML tag such as
+/// `<read_file_cont>read_file(...);</read_file_cont>` or standing alone as
+/// bare tool call(s) with no surrounding prose.
+///
+/// Prose that merely mentions a tool signature inline returns `false`.
+pub(super) fn has_unwrapped_tool_call(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let bare = super::tool::strip_code_fence(trimmed).trim();
+    if parses_only_calls(bare) {
+        return true;
+    }
+
+    has_xml_wrapped_tool_call(trimmed)
+}
+
+/// Whether `input` parses completely from start to end as one or more valid
+/// LL(1) tool calls.
+fn parses_only_calls(input: &str) -> bool {
+    let mut parser = Parser::new(input);
+    let Some(calls) = parser.parse_calls_until_end() else {
+        return false;
+    };
+
+    !calls.is_empty()
+}
+
+/// Whether `text` contains an XML-style wrapper `<tag>...</tag>` (or an
+/// unclosed `<tag>` followed by tool call(s)) whose body parses as valid LL(1)
+/// tool call(s).
+fn has_xml_wrapped_tool_call(mut text: &str) -> bool {
+    while let Some(open_start) = text.find('<') {
+        let after_lt = &text[open_start + 1..];
+        let Some(open_end) = after_lt.find('>') else {
+            return false;
+        };
+        let tag = &after_lt[..open_end];
+        let after_tag = &after_lt[open_end + 1..];
+
+        if is_xml_tag_name(tag) {
+            let close_tag = format!("</{tag}>");
+            if let Some(close_pos) = after_tag.find(&close_tag) {
+                if parses_only_calls(after_tag[..close_pos].trim()) {
+                    return true;
+                }
+            } else if parses_only_calls(after_tag.trim()) {
+                return true;
+            }
+        }
+
+        text = after_tag;
+    }
+
+    false
+}
+
+/// Whether `tag` is an XML-style identifier `[A-Za-z_][A-Za-z0-9_-]*`.
+fn is_xml_tag_name(tag: &str) -> bool {
+    let mut chars = tag.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+}
+
 /// Every valid typed tool call inside `<calls>...</calls>` blocks in `text`.
 ///
 /// Enforces the closed 11-tool [`ToolName`] terminal alphabet at parse time.
@@ -82,6 +153,24 @@ impl<'a> Parser<'a> {
         }
 
         self.rest = self.rest.strip_prefix(CALLS_CLOSE)?;
+
+        (!calls.is_empty()).then_some(calls)
+    }
+
+    /// Parse one or more `name(key=value, ...);` calls consuming the entire
+    /// remaining input.
+    fn parse_calls_until_end(&mut self) -> Option<Vec<ParsedCall>> {
+        let mut calls = Vec::new();
+        self.skip_ws();
+
+        while !self.rest.is_empty() {
+            calls.push(self.parse_call()?);
+            self.skip_ws();
+
+            if self.eat(';') {
+                self.skip_ws();
+            }
+        }
 
         (!calls.is_empty()).then_some(calls)
     }
@@ -160,10 +249,17 @@ impl<'a> Parser<'a> {
     }
 
     /// Parse a verbatim `"""..."""` string, stripping a single leading newline
-    /// immediately after the opening delimiter if present.
+    /// immediately after the opening delimiter if present. Trailing double
+    /// quotes adjacent to the closing `"""` (such as `""""`) stay part of the
+    /// string value.
     fn parse_triple_quoted(&mut self) -> Option<String> {
         let after_open = self.rest.strip_prefix("\"\"\"")?;
-        let end = after_open.find("\"\"\"")?;
+        let first_close = after_open.find("\"\"\"")?;
+        let extra_quotes = after_open[first_close + 3..]
+            .bytes()
+            .take_while(|&byte| byte == b'"')
+            .count();
+        let end = first_close + extra_quotes;
         let raw = &after_open[..end];
         let trimmed = raw
             .strip_prefix("\r\n")
@@ -450,5 +546,34 @@ edit_file(path="parser.rs", old_string="</calls>", new_string="</calls>",);
 
         assert!(parse_calls_blocks(broken).is_empty());
         assert!(has_calls_marker(broken));
+    }
+
+    #[test]
+    fn detects_hallucinated_xml_wrappers_and_bare_calls_without_false_positives() {
+        let wrapped = "<read_file_cont>\nread_file(path=\"gpu-accelerated-kubernetes/src/01-informers.md\", offset=340, limit=100);\n</read_file_cont>";
+        let bare = "read_file(path=\"src/main.rs\", offset=1, limit=50);";
+        let fenced = "```\nlist_files(path=\".\");\n```";
+        let unclosed = "<call>\nread_file(path=\"src/main.rs\");";
+
+        assert!(has_unwrapped_tool_call(wrapped));
+        assert!(has_unwrapped_tool_call(bare));
+        assert!(has_unwrapped_tool_call(fenced));
+        assert!(has_unwrapped_tool_call(unclosed));
+
+        assert!(!has_unwrapped_tool_call(
+            "Use:\nread_file(path=\"a.rs\")\nto inspect files."
+        ));
+        assert!(!has_unwrapped_tool_call("Call read_file(path) in docs."));
+        assert!(!has_unwrapped_tool_call("<div>Hello world</div>"));
+        assert!(!has_unwrapped_tool_call("Plain answer text."));
+    }
+
+    #[test]
+    fn triple_quoted_string_keeps_trailing_quote_before_closing_delimiter() {
+        let text = "<calls>\nwrite_file(path=\"a.txt\", content=\"\"\"say \"hi\"\"\"\");\n</calls>";
+        let calls = parse_calls_blocks(text);
+
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1["content"], json!("say \"hi\""));
     }
 }

@@ -17,6 +17,7 @@ use crate::constants::perf::{
 use gpu::{GpuStats, parse_nvidia_smi, parse_tegrastats};
 pub use poll::{ServerPoller, ServerStatsFeed};
 pub use server::{EngineLoad, LoadedModel, ServerGpu, ServerStats, ServerSystem, server_host};
+#[cfg(any(not(target_os = "macos"), test))]
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -310,17 +311,91 @@ struct MemoryStats {
     free_mb: u64,
 }
 
+/// Read host physical memory into a structured breakdown: `/proc/meminfo` on
+/// Linux, `sysctl hw.memsize` + `vm_stat` on macOS.
+#[cfg(target_os = "macos")]
+fn read_memory_mb() -> MemoryStats {
+    let total_bytes = Command::new("sysctl")
+        .args(["-n", "hw.memsize"])
+        .output()
+        .ok()
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let vm_stat = Command::new("vm_stat")
+        .output()
+        .ok()
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .unwrap_or_default();
+
+    parse_macos_memory(total_bytes, &vm_stat)
+}
+
 /// Read `/proc/meminfo` into a structured memory breakdown.
+#[cfg(not(target_os = "macos"))]
 fn read_memory_mb() -> MemoryStats {
     let meminfo = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
 
     memory_stats(&meminfo)
 }
 
+/// Parse macOS `sysctl hw.memsize` (bytes) and `vm_stat` text into MiB.
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_memory(total_bytes: u64, vm_stat: &str) -> MemoryStats {
+    let page_bytes = vm_stat_page_size(vm_stat);
+    let pages = |label: &str| vm_stat_pages(vm_stat, label);
+
+    let free_bytes = (pages("Pages free") + pages("Pages speculative")) * page_bytes;
+    let cached_bytes = pages("File-backed pages") * page_bytes;
+    let used_bytes =
+        (pages("Pages active") + pages("Pages wired down") + pages("Pages occupied by compressor"))
+            * page_bytes;
+    let bytes_per_mib = KIB_PER_MIB * 1024;
+
+    MemoryStats {
+        used_mb: used_bytes / bytes_per_mib,
+        total_mb: total_bytes / bytes_per_mib,
+        shared_mb: 0,
+        buffers_mb: 0,
+        cached_mb: cached_bytes / bytes_per_mib,
+        free_mb: free_bytes / bytes_per_mib,
+    }
+}
+
+/// Extract `page size of N bytes` from the first line of `vm_stat` (defaults
+/// to 4096 when absent).
+#[cfg(any(target_os = "macos", test))]
+fn vm_stat_page_size(vm_stat: &str) -> u64 {
+    let header = vm_stat.lines().next().unwrap_or_default();
+    let Some(after) = header.split("page size of ").nth(1) else {
+        return 4096;
+    };
+
+    after
+        .split_whitespace()
+        .next()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(4096)
+}
+
+/// Read the integer page count for `label:` from `vm_stat`.
+#[cfg(any(target_os = "macos", test))]
+fn vm_stat_pages(vm_stat: &str, label: &str) -> u64 {
+    vm_stat
+        .lines()
+        .find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            (key.trim() == label).then_some(value)
+        })
+        .and_then(|value| value.trim().trim_end_matches('.').parse().ok())
+        .unwrap_or(0)
+}
+
 /// The memory breakdown from the text of `/proc/meminfo`.
 ///
 /// "Used" matches jtop: `Total - Free - Buffers - Cached - SReclaimable`,
 /// minus the memory shared with the GPU.
+#[cfg(any(not(target_os = "macos"), test))]
 fn memory_stats(meminfo: &str) -> MemoryStats {
     let fields = meminfo_fields(meminfo);
     let field = |name: &str| fields.get(name).copied().unwrap_or(0);
@@ -344,6 +419,7 @@ fn memory_stats(meminfo: &str) -> MemoryStats {
 }
 
 /// Every `Key: value kB` line of `/proc/meminfo`, as kibibytes by key.
+#[cfg(any(not(target_os = "macos"), test))]
 fn meminfo_fields(meminfo: &str) -> HashMap<&str, u64> {
     meminfo
         .lines()
@@ -353,6 +429,7 @@ fn meminfo_fields(meminfo: &str) -> HashMap<&str, u64> {
 }
 
 /// Parse a numeric value followed by a unit from a `/proc` line (e.g. "12345 kB").
+#[cfg(any(not(target_os = "macos"), test))]
 fn parse_kibibytes(rest: &str) -> u64 {
     rest.split_whitespace()
         .next()
@@ -470,6 +547,35 @@ mod tests {
         let utilization = sampler.sample().unwrap_or(0.0);
 
         assert!((0.0..=100.0).contains(&utilization));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn reads_memory_from_macos_vm_stat() {
+        let memory = read_memory_mb();
+
+        assert!(memory.total_mb > 0);
+        assert!(memory.used_mb > 0);
+        assert!(memory.used_mb <= memory.total_mb);
+    }
+
+    #[test]
+    fn parses_macos_vm_stat_for_intel_and_apple_silicon_page_sizes() {
+        let sample = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                     1024.
+Pages active:                                  65536.
+Pages speculative:                               512.
+Pages wired down:                              32768.
+File-backed pages:                             16384.
+Pages occupied by compressor:                   8192.
+";
+        let mem = parse_macos_memory(16 * 1024 * 1024 * 1024, sample);
+
+        assert_eq!(mem.total_mb, 16_384);
+        assert_eq!(mem.free_mb, 24);
+        assert_eq!(mem.cached_mb, 256);
+        assert_eq!(mem.used_mb, 1_664);
     }
 
     #[test]

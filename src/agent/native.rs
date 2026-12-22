@@ -17,7 +17,9 @@
 //! - llama.cpp server, router mode: <https://github.com/ggml-org/llama.cpp/tree/master/tools/server>
 
 use super::Question;
-use super::calls_grammar::{CALLS_CLOSE, CALLS_OPEN, has_calls_marker, parse_calls_blocks};
+use super::calls_grammar::{
+    CALLS_CLOSE, CALLS_OPEN, has_calls_marker, has_unwrapped_tool_call, parse_calls_blocks,
+};
 use super::context::{
     context_use, context_use_tokens, max_prompt_chars, max_prompt_tokens, truncate_chars,
 };
@@ -881,8 +883,8 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         // After a reply cut off at the output limit, the retry spends the
         // whole budget on the answer instead of thinking first.
         let think = self.think && self.cut_retries == 0;
-        let (wire_messages, prompt_tokens) = self.prepare_wire_messages().await;
-        let max_tokens = reply_max_tokens_for_prompt(prompt_tokens, self.num_ctx);
+        let (wire_messages, prompt_tokens, is_exact) = self.prepare_wire_messages().await;
+        let max_tokens = reply_max_tokens_for_prompt(prompt_tokens, self.num_ctx, is_exact);
         let mut body = request_body_with_messages(self.model, wire_messages, max_tokens, think);
         Sampling::for_model(self.model, self.config.temperature).write_to(&mut body);
 
@@ -893,20 +895,22 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         Ok(state_after_turn(turn))
     }
 
-    /// Render the wire messages and, when approaching the context budget on a
-    /// server that exposes `/tokenize`, verify the exact token count and
-    /// re-compact if real tokenization exceeds the prompt limit.
-    async fn prepare_wire_messages(&mut self) -> (Vec<Value>, u64) {
+    /// Render the wire messages and, when approaching either the prompt limit
+    /// or `num_ctx - MAX_OUTPUT_TOKENS` on a server exposing `/tokenize`,
+    /// verify the exact token count and re-compact if real tokenization
+    /// exceeds the prompt limit.
+    async fn prepare_wire_messages(&mut self) -> (Vec<Value>, u64, bool) {
         let mut wire = calls_messages_json(&self.messages);
         let estimated = estimate_tokens_from_chars(wire_message_chars(&wire));
         let limit = max_prompt_tokens(self.num_ctx);
+        let touches_ceiling = estimated + MAX_OUTPUT_TOKENS + CONTEXT_RESERVE_TOKENS > self.num_ctx;
 
-        if estimated < limit * 3 / 4 {
-            return (wire, estimated);
+        if estimated < limit * 3 / 4 && !touches_ceiling {
+            return (wire, estimated, false);
         }
 
         let Some(mut exact) = self.client.count_prompt_tokens(self.model, &wire).await else {
-            return (wire, estimated);
+            return (wire, estimated, false);
         };
 
         if exact > limit {
@@ -925,7 +929,7 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         self.reporter
             .report(AgentEvent::Context(context_use_tokens(exact, self.num_ctx)));
 
-        (wire, exact)
+        (wire, exact, true)
     }
 
     /// Run tool calls the model wrote as text; otherwise the text is the
@@ -1348,9 +1352,11 @@ fn announces_work(text: &str) -> bool {
 }
 
 /// The state for a reply without tool calls: blank text is an empty turn,
-/// text with a tool-call marker is a broken call, and other text the answer.
+/// text with a tool-call marker or unwrapped/hallucinated-tag call is a broken
+/// call, and other text is the answer.
 fn state_for_text(text: String) -> State {
-    let has_marker = has_calls_marker(&text) || has_raw_call_marker(&text);
+    let has_marker =
+        has_calls_marker(&text) || has_raw_call_marker(&text) || has_unwrapped_tool_call(&text);
 
     match (text.trim().is_empty(), has_marker) {
         (true, _) => State::EmptyTurn,
@@ -1478,6 +1484,12 @@ fn system_prompt() -> String {
 
 /// The opening messages: the stored conversation plus the new task when
 /// resuming, or the fresh system + task pair otherwise.
+///
+/// When the stored conversation ended with a completed prior task (an answer
+/// or a `finish` acknowledgement), the appended user message carries an
+/// explicit task-boundary header so the model does not re-answer completed
+/// clauses from earlier tasks. Interrupted runs and `ask_user` replies keep
+/// the raw user message.
 fn seed_messages(
     config: &AgentConfig,
     opening: &Opening,
@@ -1487,8 +1499,25 @@ fn seed_messages(
         return fresh_messages(config, opening);
     };
 
-    messages.push(Message::User(opening.task.to_string()));
+    let next_user = match prior_run_completed(&messages) {
+        true => format!(
+            "New task (earlier tasks in this conversation are complete; address only this new request unless asked to revisit earlier items):\n{}",
+            opening.task
+        ),
+        false => opening.task.to_string(),
+    };
+    messages.push(Message::User(next_user));
     messages
+}
+
+/// Whether `messages` ended with a completed prior task rather than an
+/// interrupted tool turn or an `ask_user` question.
+fn prior_run_completed(messages: &[Message]) -> bool {
+    match messages.last() {
+        Some(Message::Assistant { calls, .. }) => calls.is_empty(),
+        Some(Message::Tool { content, .. }) => content == "acknowledged",
+        _ => false,
+    }
 }
 
 /// The system prompt and initial user turn for a fresh run.
@@ -1682,7 +1711,7 @@ fn request_body(model: &str, messages: &[Message], num_ctx: u64, think: bool) ->
     let wire = calls_messages_json(messages);
     let prompt_tokens =
         estimate_tokens_from_chars(wire_message_chars(&wire).max(total_chars(messages)));
-    let max_tokens = reply_max_tokens_for_prompt(prompt_tokens, num_ctx);
+    let max_tokens = reply_max_tokens_for_prompt(prompt_tokens, num_ctx, false);
 
     request_body_with_messages(model, wire, max_tokens, think)
 }
@@ -1729,11 +1758,17 @@ fn wire_message_chars(messages: &[Value]) -> usize {
 }
 
 /// Remaining output token budget for a prompt of `prompt_tokens`, guaranteeing
-/// `prompt_tokens + max_tokens <= num_ctx` whenever room remains.
-fn reply_max_tokens_for_prompt(prompt_tokens: u64, num_ctx: u64) -> u64 {
+/// `prompt_tokens + max_tokens <= num_ctx` whenever room remains. When
+/// `is_exact` is `false` (fallback char estimate without `/tokenize`), adds a
+/// proportional safety margin for dense tokenization and chat-template tokens.
+fn reply_max_tokens_for_prompt(prompt_tokens: u64, num_ctx: u64, is_exact: bool) -> u64 {
+    let reserve = match is_exact {
+        true => CONTEXT_RESERVE_TOKENS,
+        false => CONTEXT_RESERVE_TOKENS.max(prompt_tokens / 4),
+    };
     let remaining = num_ctx
         .saturating_sub(prompt_tokens)
-        .saturating_sub(CONTEXT_RESERVE_TOKENS);
+        .saturating_sub(reserve);
 
     if remaining < MIN_OUTPUT_TOKENS {
         return num_ctx
@@ -4501,5 +4536,38 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn completed_prior_run_frames_follow_up_with_new_task_boundary() {
+        let prior = vec![
+            json!({"role": "system", "content": "rules"}),
+            json!({"role": "user", "content": "Task:\nDeploy to Orange Pi"}),
+            json!({"role": "assistant", "content": "<calls>\nfinish(summary=\"Done\");\n</calls>", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "finish", "arguments": "{\"summary\":\"Done\"}"}}
+            ]}),
+            json!({"role": "tool", "tool_call_id": "c1", "content": "acknowledged"}),
+        ];
+        let config = test_config(Path::new("/tmp"), 4);
+        let opening = Opening {
+            task: "Is the IR identical across vendors?",
+            earlier: "",
+            think: true,
+        };
+
+        let messages = seed_messages(&config, &opening, Some(prior));
+        let last = messages
+            .last()
+            .map(|m| format!("{m:?}"))
+            .unwrap_or_default();
+
+        assert!(
+            last.contains("New task (earlier tasks in this conversation are complete"),
+            "{last}"
+        );
+        assert!(
+            last.contains("Is the IR identical across vendors?"),
+            "{last}"
+        );
     }
 }
