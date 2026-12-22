@@ -12,6 +12,7 @@
 
 mod command;
 mod files;
+mod gitignore;
 mod path;
 pub(crate) mod sandbox;
 #[cfg(test)]

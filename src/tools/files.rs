@@ -10,6 +10,7 @@
 //! - `walkdir` for recursive traversal: <https://docs.rs/walkdir/latest/walkdir/>
 //! - Path traversal attack: <https://owasp.org/www-community/attacks/Path_Traversal>
 
+use super::gitignore::GitIgnore;
 use super::path::{canonical_root, ensure_canonical_within_root, resolve_in_root};
 use super::text::{truncate, truncate_to};
 use crate::constants::tools::{
@@ -53,8 +54,9 @@ fn relative_to_root<'a>(path: &'a Path, root: &Path, canonical_root: &Path) -> &
 }
 
 /// Build a recursive directory walker that skips the directories
-/// [`is_skipped_dir`] names. The directory the walk starts in is never
-/// skipped, so asking for `data` explicitly still lists it.
+/// [`is_skipped_dir`] names and paths ignored by the workspace `.gitignore`.
+/// The directory the walk starts in is never skipped, so asking for `data`
+/// or `book/book` explicitly still lists it.
 ///
 /// # Arguments
 /// - `start`: canonical directory to walk.
@@ -68,22 +70,28 @@ fn walker<'a>(
     workspace: &'a Path,
     max_depth: usize,
 ) -> impl Iterator<Item = Result<DirEntry, walkdir::Error>> + 'a {
+    let gitignore = GitIgnore::load(workspace);
+
     WalkDir::new(start)
         .max_depth(max_depth)
         .follow_links(false)
         .into_iter()
-        .filter_entry(move |entry| is_walked(entry, workspace))
+        .filter_entry(move |entry| is_walked(entry, workspace, &gitignore))
 }
 
 /// Whether the walk enters or yields `entry`: everything except a skipped
-/// directory below the start of the walk.
-fn is_walked(entry: &DirEntry, workspace: &Path) -> bool {
-    !is_nested_directory(entry) || !is_skipped_dir(entry.path(), workspace)
-}
+/// directory or a `.gitignore`-ignored path below the start of the walk.
+fn is_walked(entry: &DirEntry, workspace: &Path, gitignore: &GitIgnore) -> bool {
+    if entry.depth() == 0 {
+        return true;
+    }
 
-/// Whether `entry` is a directory below the start of the walk.
-fn is_nested_directory(entry: &DirEntry) -> bool {
-    entry.depth() > 0 && entry.file_type().is_dir()
+    if entry.file_type().is_dir() && is_skipped_dir(entry.path(), workspace) {
+        return false;
+    }
+
+    let relative = entry.path().strip_prefix(workspace).unwrap_or(entry.path());
+    !gitignore.is_ignored(relative, entry.file_type().is_dir())
 }
 
 /// Whether a walk item is a file, or an error that must reach the caller.
@@ -1838,6 +1846,34 @@ mod tests {
         let message = format!("{error:?}");
 
         assert!(message.contains("First difference at line 3:"), "{message}");
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn list_and_grep_skip_gitignored_paths_unless_requested_directly() -> Result<()> {
+        let root = temp_dir();
+        fs::write(root.join(".gitignore"), "/book/book/\n*.generated.js\n")?;
+        fs::create_dir_all(root.join("book/src"))?;
+        fs::create_dir_all(root.join("book/book"))?;
+        fs::write(root.join("book/src/ch01.md"), "needle in source\n")?;
+        fs::write(root.join("book/book/print.html"), "needle in generated\n")?;
+        fs::write(root.join("searchindex.generated.js"), "needle in js\n")?;
+
+        let listed = list_files(&root, ".", 3)?;
+        assert!(listed.contains("book/src/ch01.md"), "{listed}");
+        assert!(!listed.contains("book/book/print.html"), "{listed}");
+        assert!(!listed.contains("searchindex.generated.js"), "{listed}");
+
+        let grepped = grep_files(&root, "needle", ".", 20)?;
+        assert!(grepped.contains("book/src/ch01.md"), "{grepped}");
+        assert!(!grepped.contains("book/book/print.html"), "{grepped}");
+        assert!(!grepped.contains("searchindex.generated.js"), "{grepped}");
+
+        // Explicitly naming an ignored directory still lists it.
+        let explicit = list_files(&root, "book/book", 2)?;
+        assert!(explicit.contains("book/book/print.html"), "{explicit}");
+
         fs::remove_dir_all(root)?;
         Ok(())
     }

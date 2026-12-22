@@ -18,7 +18,9 @@
 
 use super::Question;
 use super::calls_grammar::{CALLS_CLOSE, CALLS_OPEN, has_calls_marker, parse_calls_blocks};
-use super::context::{context_use, max_prompt_chars, truncate_chars};
+use super::context::{
+    context_use, context_use_tokens, max_prompt_chars, max_prompt_tokens, truncate_chars,
+};
 use super::environment::{environment_facts, project_has_build_manifest};
 use super::execute::{absolute_paths, run_tool_call};
 use super::file_log::FileLog;
@@ -283,6 +285,13 @@ impl Message {
         matches!(self, Self::Tool { .. })
     }
 
+    /// Clear stored reasoning on this message when it is an assistant turn.
+    fn clear_reasoning(&mut self) {
+        if let Self::Assistant { reasoning, .. } = self {
+            reasoning.clear();
+        }
+    }
+
     /// Shorten a tool result to at most `max_chars` characters; other
     /// messages stay as they are.
     fn shorten_tool_result(&mut self, max_chars: usize) {
@@ -437,6 +446,19 @@ impl Turn {
     }
 }
 
+/// Incremental string-literal state while scanning a streamed `<calls>` block
+/// for its closing `</calls>` tag.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum CallsQuoteState {
+    /// Outside any string literal.
+    #[default]
+    Plain,
+    /// Inside a single- or double-quoted string with delimiter `quote`.
+    Quoted(char),
+    /// Inside a triple-quoted verbatim `"""..."""` string.
+    Triple,
+}
+
 /// Collects one streamed turn and prints its text and reasoning live.
 struct TurnPrinter {
     /// The turn received so far.
@@ -445,7 +467,7 @@ struct TurnPrinter {
     show_thinking: bool,
     /// Whether reasoning text is being printed right now.
     is_thinking: bool,
-    /// Whether streaming has entered a `<calls>` block.
+    /// Whether streaming is currently inside a `<calls>` block.
     in_calls_block: bool,
     /// Whether visible answer text has been emitted.
     visible_started: bool,
@@ -458,6 +480,13 @@ struct TurnPrinter {
     calls_name: String,
     /// Raw buffer after `<calls>` until the first tool name is extracted.
     calls_head: String,
+    /// Accumulated body of the active `<calls>` block (after `<calls>`).
+    calls_buf: String,
+    /// Next byte offset in `calls_buf` to scan for `</calls>`.
+    calls_scan: usize,
+    /// Quote state at `calls_scan` so `</calls>` inside strings never closes
+    /// the block early.
+    calls_quote: CallsQuoteState,
 }
 
 impl TurnPrinter {
@@ -473,6 +502,9 @@ impl TurnPrinter {
             calls_bytes: 0,
             calls_name: String::new(),
             calls_head: String::new(),
+            calls_buf: String::new(),
+            calls_scan: 0,
+            calls_quote: CallsQuoteState::Plain,
         }
     }
 
@@ -483,6 +515,7 @@ impl TurnPrinter {
             Delta::Content(text) => self.content(&text, reporter),
             Delta::ToolCalls(calls) => self.tool_calls(calls, reporter),
             Delta::Cut => self.turn.is_cut = true,
+            Delta::Repeat => self.turn.is_runaway = true,
         }
     }
 
@@ -512,28 +545,35 @@ impl TurnPrinter {
         self.is_thinking = false;
     }
 
-    /// Add reply text to the turn, hiding `<calls>` blocks and reporting
-    /// drafting progress instead.
+    /// Add reply text to the turn, hiding `<calls>...</calls>` blocks while
+    /// reporting drafting progress and resuming visible prose after `</calls>`.
     fn content<R: Reporter>(&mut self, text: &str, reporter: &mut R) {
         self.end_thinking(reporter);
         self.turn.content.push_str(text);
         self.turn.is_runaway = ends_in_a_loop(&self.turn.content);
 
-        if self.in_calls_block {
-            self.report_calls_progress(text, reporter);
-            return;
+        let mut remaining = text.to_string();
+        while !remaining.is_empty() {
+            remaining = match self.in_calls_block {
+                true => self.consume_calls_chunk(&remaining, reporter),
+                false => self.consume_visible_chunk(&remaining, reporter),
+            };
         }
+    }
 
+    /// Process a chunk while outside a `<calls>` block, returning any tail
+    /// starting at `<calls>` to be consumed in calls mode.
+    fn consume_visible_chunk<R: Reporter>(&mut self, text: &str, reporter: &mut R) -> String {
         self.pending_tag.push_str(text);
         if let Some(open) = self.pending_tag.find(CALLS_OPEN) {
             let before = self.pending_tag[..open].to_string();
-            let calls_part = self.pending_tag[open..].to_string();
+            let after_open = self.pending_tag[open + CALLS_OPEN.len()..].to_string();
             self.pending_tag.clear();
-            self.in_calls_block = true;
+            self.enter_calls_block();
 
             self.emit_visible(&before, reporter);
-            self.report_calls_progress(&calls_part, reporter);
-            return;
+            self.report_calls_progress(CALLS_OPEN, reporter);
+            return after_open;
         }
 
         let keep = trailing_calls_prefix(&self.pending_tag);
@@ -541,6 +581,106 @@ impl TurnPrinter {
         if emit_len > 0 {
             let visible: String = self.pending_tag.drain(..emit_len).collect();
             self.emit_visible(&visible, reporter);
+        }
+        String::new()
+    }
+
+    /// Process a chunk while inside a `<calls>` block, returning any prose
+    /// that follows the closing `</calls>` tag.
+    fn consume_calls_chunk<R: Reporter>(&mut self, text: &str, reporter: &mut R) -> String {
+        let prev_len = self.calls_buf.len();
+        self.calls_buf.push_str(text);
+
+        let Some(close_pos) = self.scan_for_calls_close() else {
+            self.report_calls_progress(text, reporter);
+            return String::new();
+        };
+
+        let close_end = close_pos + CALLS_CLOSE.len();
+        let progress_end = close_end.saturating_sub(prev_len).min(text.len());
+        self.report_calls_progress(&text[..progress_end], reporter);
+
+        let trailing = self.calls_buf[close_end..].to_string();
+        self.exit_calls_block();
+        trailing
+    }
+
+    /// Reset per-block state upon entering `<calls>`.
+    fn enter_calls_block(&mut self) {
+        self.in_calls_block = true;
+        self.calls_bytes = 0;
+        self.calls_name.clear();
+        self.calls_head.clear();
+        self.calls_buf.clear();
+        self.calls_scan = 0;
+        self.calls_quote = CallsQuoteState::Plain;
+    }
+
+    /// Clear per-block state after `</calls>` so following prose prints visibly.
+    fn exit_calls_block(&mut self) {
+        self.in_calls_block = false;
+        self.calls_bytes = 0;
+        self.calls_name.clear();
+        self.calls_head.clear();
+        self.calls_buf.clear();
+        self.calls_scan = 0;
+        self.calls_quote = CallsQuoteState::Plain;
+    }
+
+    /// Incrementally scan `calls_buf` from `calls_scan` for `</calls>` outside
+    /// string literals, returning its byte index in `calls_buf` when found.
+    fn scan_for_calls_close(&mut self) -> Option<usize> {
+        loop {
+            let rest = &self.calls_buf[self.calls_scan..];
+            if rest.is_empty() {
+                return None;
+            }
+
+            match self.calls_quote {
+                CallsQuoteState::Triple => {
+                    if let Some(end) = rest.find("\"\"\"") {
+                        self.calls_scan += end + 3;
+                        self.calls_quote = CallsQuoteState::Plain;
+                    } else {
+                        self.calls_scan = self.calls_buf.len().saturating_sub(2);
+                        return None;
+                    }
+                }
+                CallsQuoteState::Quoted(quote) => {
+                    let mut chars = rest.char_indices();
+                    let (_, ch) = chars.next()?;
+                    if ch == '\\' {
+                        let (next_idx, next_ch) = chars.next()?;
+                        self.calls_scan += next_idx + next_ch.len_utf8();
+                    } else {
+                        self.calls_scan += ch.len_utf8();
+                        if ch == quote {
+                            self.calls_quote = CallsQuoteState::Plain;
+                        }
+                    }
+                }
+                CallsQuoteState::Plain => {
+                    if rest.starts_with(CALLS_CLOSE) {
+                        return Some(self.calls_scan);
+                    }
+                    if rest.len() < CALLS_CLOSE.len() && CALLS_CLOSE.starts_with(rest) {
+                        return None;
+                    }
+                    if rest.starts_with("\"\"\"") {
+                        self.calls_scan += 3;
+                        self.calls_quote = CallsQuoteState::Triple;
+                        continue;
+                    }
+                    if rest.len() < 3 && "\"\"\"".starts_with(rest) {
+                        return None;
+                    }
+                    let ch = rest.chars().next()?;
+                    self.calls_scan += ch.len_utf8();
+                    if ch == '"' || ch == '\'' {
+                        self.calls_quote = CallsQuoteState::Quoted(ch);
+                    }
+                }
+            }
         }
     }
 
@@ -657,6 +797,9 @@ struct Run<'a, R, C> {
     cut_retries: u8,
     /// Replies in a row that announced work without a tool call.
     promise_retries: u8,
+    /// Normalized text of the previous plain-prose assistant reply (without
+    /// tool calls), used to stop retrying when a model repeats itself verbatim.
+    last_prose_reply: Option<String>,
     /// Messages sent to the model, trimmed to fit the context window.
     messages: Vec<Message>,
     /// Full message history, never trimmed; written to the transcript.
@@ -734,7 +877,9 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         // After a reply cut off at the output limit, the retry spends the
         // whole budget on the answer instead of thinking first.
         let think = self.think && self.cut_retries == 0;
-        let mut body = request_body(self.model, &self.messages, self.num_ctx, think);
+        let (wire_messages, prompt_tokens) = self.prepare_wire_messages().await;
+        let max_tokens = reply_max_tokens_for_prompt(prompt_tokens, self.num_ctx);
+        let mut body = request_body_with_messages(self.model, wire_messages, max_tokens, think);
         Sampling::for_model(self.model, self.config.temperature).write_to(&mut body);
 
         let turn = stream_turn(self.client, body, self.reporter, self.config.show_thinking)
@@ -742,6 +887,41 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
             .with_context(|| format!("model call failed at step {}", self.step))?;
 
         Ok(state_after_turn(turn))
+    }
+
+    /// Render the wire messages and, when approaching the context budget on a
+    /// server that exposes `/tokenize`, verify the exact token count and
+    /// re-compact if real tokenization exceeds the prompt limit.
+    async fn prepare_wire_messages(&mut self) -> (Vec<Value>, u64) {
+        let mut wire = calls_messages_json(&self.messages);
+        let estimated = estimate_tokens_from_chars(wire_message_chars(&wire));
+        let limit = max_prompt_tokens(self.num_ctx);
+
+        if estimated < limit * 3 / 4 {
+            return (wire, estimated);
+        }
+
+        let Some(mut exact) = self.client.count_prompt_tokens(self.model, &wire).await else {
+            return (wire, estimated);
+        };
+
+        if exact > limit {
+            let current_chars = total_chars(&self.messages);
+            let tightened =
+                ((current_chars as u128 * limit as u128) / exact.max(1) as u128) as usize * 9 / 10;
+            fit_to_budget(&mut self.messages, tightened.max(256));
+            wire = calls_messages_json(&self.messages);
+            exact = self
+                .client
+                .count_prompt_tokens(self.model, &wire)
+                .await
+                .unwrap_or_else(|| estimate_tokens_from_chars(wire_message_chars(&wire)));
+        }
+
+        self.reporter
+            .report(AgentEvent::Context(context_use_tokens(exact, self.num_ctx)));
+
+        (wire, exact)
     }
 
     /// Run tool calls the model wrote as text; otherwise the text is the
@@ -840,6 +1020,9 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         let answer = text.trim();
         self.empty_retries = 0;
         self.cut_retries = 0;
+        let normalized = normalize_prose(answer);
+        let is_duplicate = self.last_prose_reply.as_deref() == Some(normalized.as_str());
+        self.last_prose_reply = Some(normalized);
 
         // The answer stays in the conversation either way: a resumed run
         // needs it, and a rejected one needs it before the feedback.
@@ -849,7 +1032,7 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
             calls: Vec::new(),
         });
 
-        if self.is_unkept_promise(answer) {
+        if !is_duplicate && self.is_unkept_promise(answer) {
             return self.ask_for_the_promised_call();
         }
 
@@ -889,6 +1072,7 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         self.empty_retries = 0;
         self.cut_retries = 0;
         self.promise_retries = 0;
+        self.last_prose_reply = None;
         let prose = prose_before_calls(&turn.content).to_string();
         self.record(Message::Assistant {
             content: turn.content,
@@ -1103,9 +1287,58 @@ fn state_after_turn(turn: Turn) -> State {
     }
 }
 
-/// Whether `text` announces work to come, such as "I will rewrite the file".
+/// Maximum character length of a short deferred-action stub that
+/// [`announces_work`] will treat as an unkept promise.
+const MAX_PROMISE_STUB_CHARS: usize = 240;
+
+/// Explanatory openers that naturally begin a complete answer rather than
+/// deferring a tool call.
+const EXPLANATORY_OPENERS: [&str; 9] = [
+    "let me explain",
+    "let me walk",
+    "let me break",
+    "let me clarify",
+    "let me summarize",
+    "i will explain",
+    "i'll explain",
+    "i will show",
+    "i'll show",
+];
+
+/// Collapse whitespace and lowercase prose so identical repeated answers can
+/// be detected across turns.
+fn normalize_prose(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+/// Whether `text` is a short stub announcing deferred tool work (such as
+/// `"I will start by rewriting the file now."`) rather than a complete answer.
 fn announces_work(text: &str) -> bool {
-    let lower = text.to_lowercase();
+    let trimmed = text.trim();
+    if trimmed.len() > MAX_PROMISE_STUB_CHARS
+        || trimmed.contains("```")
+        || trimmed
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count()
+            > 3
+        || trimmed
+            .lines()
+            .any(|line| line.trim_start().starts_with("# "))
+    {
+        return false;
+    }
+
+    let lower = trimmed.to_lowercase();
+    if EXPLANATORY_OPENERS
+        .iter()
+        .any(|opener| lower.contains(opener))
+    {
+        return false;
+    }
 
     PROMISE_PHRASES.iter().any(|phrase| lower.contains(phrase))
 }
@@ -1186,6 +1419,7 @@ pub(super) async fn run_native_agent<'a, R: Reporter, C: Confirmer>(
         empty_retries: 0,
         cut_retries: 0,
         promise_retries: 0,
+        last_prose_reply: None,
         full_conversation: messages.clone(),
         messages,
         files,
@@ -1439,26 +1673,71 @@ fn parse_arguments(raw: &str) -> Value {
 /// Models trained on the LL(1) `<calls>` grammar omit `tools` and `tool_choice`
 /// so the server does not inject a competing tool-call template, and serialize
 /// tool results as `<results>...</results>` user messages.
+#[cfg(test)]
 fn request_body(model: &str, messages: &[Message], num_ctx: u64, think: bool) -> Value {
-    let max_tokens = reply_max_tokens(total_chars(messages), num_ctx);
+    let wire = calls_messages_json(messages);
+    let prompt_tokens =
+        estimate_tokens_from_chars(wire_message_chars(&wire).max(total_chars(messages)));
+    let max_tokens = reply_max_tokens_for_prompt(prompt_tokens, num_ctx);
 
+    request_body_with_messages(model, wire, max_tokens, think)
+}
+
+/// Build the `/chat/completions` body from pre-rendered wire messages and an
+/// already-computed `max_tokens` limit.
+fn request_body_with_messages(
+    model: &str,
+    wire_messages: Vec<Value>,
+    max_tokens: u64,
+    think: bool,
+) -> Value {
     json!({
         "model": model,
-        "messages": calls_messages_json(messages),
+        "messages": wire_messages,
         "max_tokens": max_tokens,
         "stream": true,
         "chat_template_kwargs": { "enable_thinking": think },
     })
 }
 
-/// Remaining output token budget for a prompt of `prompt_chars`.
-fn reply_max_tokens(prompt_chars: usize, num_ctx: u64) -> u64 {
-    let prompt_tokens = (prompt_chars as f64 / CHARS_PER_TOKEN).ceil() as u64;
+/// Estimated token count from a character length using [`CHARS_PER_TOKEN`].
+fn estimate_tokens_from_chars(chars: usize) -> u64 {
+    (chars as f64 / CHARS_PER_TOKEN).ceil() as u64
+}
 
-    num_ctx
+/// Total character count of rendered wire messages (`content` plus
+/// `reasoning_content`).
+fn wire_message_chars(messages: &[Value]) -> usize {
+    messages
+        .iter()
+        .map(|message| {
+            let content = message
+                .get("content")
+                .and_then(Value::as_str)
+                .map_or(0, str::len);
+            let reasoning = message
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .map_or(0, str::len);
+            content + reasoning
+        })
+        .sum()
+}
+
+/// Remaining output token budget for a prompt of `prompt_tokens`, guaranteeing
+/// `prompt_tokens + max_tokens <= num_ctx` whenever room remains.
+fn reply_max_tokens_for_prompt(prompt_tokens: u64, num_ctx: u64) -> u64 {
+    let remaining = num_ctx
         .saturating_sub(prompt_tokens)
-        .saturating_sub(CONTEXT_RESERVE_TOKENS)
-        .clamp(MIN_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS)
+        .saturating_sub(CONTEXT_RESERVE_TOKENS);
+
+    if remaining < MIN_OUTPUT_TOKENS {
+        return num_ctx
+            .saturating_sub(prompt_tokens)
+            .clamp(1, MIN_OUTPUT_TOKENS);
+    }
+
+    remaining.clamp(MIN_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS)
 }
 
 /// Render `messages` for an LL(1) `<calls>` model: assistant turns carry raw
@@ -1490,7 +1769,7 @@ fn calls_messages_json(messages: &[Message]) -> Vec<Value> {
                             .iter()
                             .map(|call| (call.id.clone(), call.name.clone()))
                             .collect();
-                        let history = if calls.is_empty() {
+                        let history = if calls.is_empty() || has_calls_marker(content) {
                             content.clone()
                         } else {
                             render_calls_history(calls)
@@ -1696,12 +1975,18 @@ fn prompt_budget(num_ctx: u64) -> usize {
     max_prompt_chars(num_ctx)
 }
 
-/// Make the messages fit in `budget` characters: drop the oldest turns after
-/// the system prompt and the task, keeping at least the newest turn, then
-/// shorten tool results when that is not enough.
+/// Make the messages fit in `budget` characters: first clear stale reasoning
+/// from older assistant turns, then drop the oldest turns after the system
+/// prompt and the task (keeping at least the newest turn), then clear any
+/// remaining reasoning and shorten tool results when that is not enough.
 ///
 /// Turns are dropped whole, so no tool call loses its result.
 fn fit_to_budget(messages: &mut Vec<Message>, budget: usize) {
+    if total_chars(messages) <= budget {
+        return;
+    }
+
+    clear_older_reasoning(messages);
     if total_chars(messages) <= budget {
         return;
     }
@@ -1712,7 +1997,24 @@ fn fit_to_budget(messages: &mut Vec<Message>, budget: usize) {
     drop_turns_over_room(&mut recent, room);
     drop_orphan_results(&mut recent);
     messages.append(&mut recent);
+    if total_chars(messages) > budget {
+        messages.iter_mut().for_each(Message::clear_reasoning);
+    }
     shorten_tool_results(messages, budget);
+}
+
+/// Clear `reasoning` on every assistant message except the newest one,
+/// freeing older scratchpad text without losing tool calls or results.
+fn clear_older_reasoning(messages: &mut [Message]) {
+    let last_assistant = messages
+        .iter()
+        .rposition(|message| matches!(message, Message::Assistant { .. }));
+
+    for (index, message) in messages.iter_mut().enumerate() {
+        if Some(index) != last_assistant {
+            message.clear_reasoning();
+        }
+    }
 }
 
 /// Drop whole turns from the front of `recent` until it fits in `room`
@@ -1743,15 +2045,29 @@ fn shorten_tool_results(messages: &mut [Message], budget: usize) {
         .for_each(|message| message.shorten_tool_result(share));
 }
 
+/// Approximate characters added by [`truncate_chars`]'s omission marker.
+const TRUNCATION_MARKER_OVERHEAD: usize = 40;
+
 /// The characters each tool result may keep: what the other messages leave
-/// of `budget`, split evenly, and never below [`MIN_TOOL_RESULT_CHARS`].
+/// of `budget`, split evenly, accounting for truncation markers so even a
+/// turn with dozens of tool results still fits within `budget`.
 fn tool_result_share(messages: &[Message], budget: usize) -> usize {
     let results: Vec<&str> = messages.iter().filter_map(Message::tool_content).collect();
+    let count = results.len().max(1);
     let result_chars: usize = results.iter().map(|content| content.len()).sum();
     let other_chars = total_chars(messages) - result_chars;
     let room = budget.saturating_sub(other_chars);
+    let per_result = room / count;
 
-    (room / results.len().max(1)).max(MIN_TOOL_RESULT_CHARS)
+    if per_result <= MIN_TOOL_RESULT_CHARS {
+        return per_result
+            .saturating_sub(TRUNCATION_MARKER_OVERHEAD)
+            .max(64);
+    }
+
+    per_result
+        .saturating_sub(TRUNCATION_MARKER_OVERHEAD)
+        .max(MIN_TOOL_RESULT_CHARS)
 }
 
 /// Combined character size of `messages`.
@@ -3983,5 +4299,189 @@ mod tests {
             Some("read_file")
         );
         assert_eq!(extract_calls_tool_name("<calls>\nnot_a_tool("), None);
+    }
+
+    #[test]
+    fn fit_to_budget_clears_older_reasoning_and_bounds_seventy_batched_reads() {
+        let mut messages = vec![
+            Message::System("system".to_string()),
+            Message::User("explain the project".to_string()),
+            Message::Assistant {
+                content: "<calls>\nlist_files(path=\".\");\n</calls>".to_string(),
+                reasoning: "r".repeat(50_000),
+                calls: vec![read_call("c0")],
+            },
+            Message::Tool {
+                id: "c0".to_string(),
+                content: "src/main.rs".to_string(),
+            },
+        ];
+
+        // Clearing older reasoning alone should bring a turn back under budget
+        // without dropping the turn.
+        fit_to_budget(&mut messages, 10_000);
+        assert_eq!(messages.len(), 4);
+        assert!(total_chars(&messages) <= 10_000);
+
+        // Now simulate one huge turn with 70 batched read_file calls (20k each).
+        let calls: Vec<Invocation> = (0..70).map(|i| read_call(&format!("b{i}"))).collect();
+        messages.push(Message::Assistant {
+            content: String::new(),
+            reasoning: "t".repeat(10_000),
+            calls,
+        });
+        for i in 0..70 {
+            messages.push(Message::Tool {
+                id: format!("b{i}"),
+                content: "x".repeat(20_000),
+            });
+        }
+
+        let budget = prompt_budget(32_768);
+        fit_to_budget(&mut messages, budget);
+
+        let body = request_body("m", &messages, 32_768, true);
+        let wire_chars = wire_message_chars(body["messages"].as_array().unwrap());
+        let est_tokens = estimate_tokens_from_chars(wire_chars);
+        let max_tokens = body["max_tokens"].as_u64().unwrap();
+
+        assert!(
+            total_chars(&messages) <= budget,
+            "total_chars={} exceeded budget={budget}",
+            total_chars(&messages)
+        );
+        assert!(
+            est_tokens + max_tokens <= 32_768,
+            "est_tokens={est_tokens} + max_tokens={max_tokens} > 32768"
+        );
+    }
+
+    #[test]
+    fn printer_resumes_visible_prose_after_closing_calls_tag_even_across_chunks() {
+        let mut reporter = RecordingReporter::default();
+        let mut printer = TurnPrinter::new(true);
+
+        for chunk in [
+            "Before.\n<cal",
+            "ls>\nedit_file(path=\"p.rs\", old_string=\"</calls>\", new_string=\"\"\"</calls>\"\"\");\n</cal",
+            "ls>\nPROSE AFTER CALLS",
+        ] {
+            printer.take(Delta::Content(chunk.to_string()), &mut reporter);
+        }
+        let turn = printer.finish(&mut reporter);
+
+        assert!(turn.content.contains("PROSE AFTER CALLS"));
+        assert!(reporter.output.contains("Before."), "{}", reporter.output);
+        assert!(
+            reporter.output.contains("PROSE AFTER CALLS"),
+            "{}",
+            reporter.output
+        );
+        assert!(
+            !reporter.output.contains("old_string="),
+            "closing tag inside string literal must not leak calls body: {}",
+            reporter.output
+        );
+    }
+
+    #[test]
+    fn calls_messages_json_preserves_verbatim_calls_turn_for_prefix_cache() {
+        let verbatim =
+            "Before calls.\n<calls>\nread_file(limit=10, path=\"src/main.rs\");\n</calls>";
+        let messages = vec![
+            Message::System("sys".to_string()),
+            Message::User("task".to_string()),
+            Message::Assistant {
+                content: verbatim.to_string(),
+                reasoning: "plan".to_string(),
+                calls: vec![Invocation {
+                    id: "c1".to_string(),
+                    name: "read_file".to_string(),
+                    arguments: r#"{"limit":10,"path":"src/main.rs"}"#.to_string(),
+                }],
+            },
+            Message::Tool {
+                id: "c1".to_string(),
+                content: "fn main() {}".to_string(),
+            },
+        ];
+
+        let wire = calls_messages_json(&messages);
+
+        assert_eq!(wire[2]["content"].as_str(), Some(verbatim));
+        assert_eq!(
+            wire[3]["content"].as_str(),
+            Some("<results>\nread_file: fn main() {}\n</results>")
+        );
+    }
+
+    #[tokio::test]
+    async fn thor_cut_repeat_routes_to_runaway_not_output_limit_cut() -> Result<()> {
+        let root = crate::test_support::unique_temp_dir("openbatrangs-cut-repeat");
+        let config = test_config(&root, 6);
+        let replies = vec![
+            Reply::openai_stream_repeat(&[text_delta("Short repeated text.")]),
+            Reply::openai_stream(&[text_delta("Clean answer.")]),
+        ];
+
+        let (requests, output) = requests_of_run(&config, "m", "explain it", replies).await?;
+
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].contains("kept repeating the same text"),
+            "{}",
+            requests[1]
+        );
+        assert!(
+            !requests[1].contains("Write a long file in parts"),
+            "must not send CUT_REPLY_NOTE for a repeat cut"
+        );
+        assert!(output.contains("Clean answer."));
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explanatory_answer_starting_with_let_me_explain_is_accepted_immediately() -> Result<()>
+    {
+        let root = crate::test_support::unique_temp_dir("openbatrangs-explain-let-me");
+        let config = test_config(&root, 6);
+        let answer =
+            "Let me explain the kernel loop. The loop body is GLSL source text, not Rust code.";
+        let replies = vec![Reply::openai_stream(&[text_delta(answer)])];
+
+        let (requests, output) =
+            requests_of_run(&config, "m", "why is the loop c-style?", replies).await?;
+
+        assert_eq!(requests.len(), 1);
+        assert!(!output.contains("described its next step"));
+        assert!(output.contains(answer));
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn identical_repeated_prose_stops_promise_retries_immediately() -> Result<()> {
+        let root = crate::test_support::unique_temp_dir("openbatrangs-dup-prose");
+        let config = test_config(&root, 6);
+        let stub = "Let me read the remaining files.";
+        let replies = vec![
+            Reply::openai_stream(&[text_delta(stub)]),
+            Reply::openai_stream(&[text_delta(stub)]),
+        ];
+
+        let (requests, output) = requests_of_run(&config, "m", "inspect project", replies).await?;
+
+        assert_eq!(
+            requests.len(),
+            2,
+            "duplicate retry must stop immediately instead of retrying a third time"
+        );
+        assert_eq!(output.matches("described its next step").count(), 1);
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 }

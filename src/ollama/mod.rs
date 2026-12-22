@@ -35,7 +35,9 @@ use crate::constants::ollama::{
 use anyhow::{Context, Result, anyhow, bail};
 use reader::DeltaStream;
 use reqwest::{Response, StatusCode};
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Client for talking to a local Ollama server.
@@ -49,6 +51,9 @@ pub struct OllamaClient {
     api: Api,
     /// Context window in tokens to use when the server reports none.
     pub context_window: Option<u64>,
+    /// Whether the server's `/tokenize` endpoint may be supported; flipped to
+    /// `false` after a 404/405/501 so unsupported servers are probed at most once.
+    tokenize_supported: Arc<AtomicBool>,
 }
 
 /// The HTTP API spoken by the model server.
@@ -95,6 +100,7 @@ impl OllamaClient {
             http,
             api: Api::Ollama,
             context_window: None,
+            tokenize_supported: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -138,6 +144,7 @@ impl OllamaClient {
                 think,
             },
             context_window: None,
+            tokenize_supported: Arc::new(AtomicBool::new(true)),
         })
     }
 
@@ -211,6 +218,45 @@ impl OllamaClient {
             .json()
             .await
             .with_context(|| format!("failed to parse the response from {url}"))
+    }
+
+    /// Exact prompt token count from an OpenAI-compatible server's `/tokenize`
+    /// endpoint (exposed by vLLM and llama.cpp), or `None` when unsupported or
+    /// unreachable. A 404/405/501 response disables further probes on this client.
+    pub async fn count_prompt_tokens(&self, model: &str, messages: &[Value]) -> Option<u64> {
+        if !self.is_openai() || !self.tokenize_supported.load(Ordering::Relaxed) {
+            return None;
+        }
+
+        let url = format!("{}/tokenize", openai::server_root(&self.base_url));
+        let response = self
+            .authorize(self.http.post(&url))
+            .timeout(Duration::from_secs(5))
+            .json(&json!({ "model": model, "messages": messages }))
+            .send()
+            .await
+            .ok()?;
+
+        match response.status() {
+            status if status.is_success() => {
+                let count = response
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|body| body.get("count").and_then(Value::as_u64));
+                if count.is_none() {
+                    self.tokenize_supported.store(false, Ordering::Relaxed);
+                }
+                count
+            }
+            StatusCode::NOT_FOUND
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::NOT_IMPLEMENTED => {
+                self.tokenize_supported.store(false, Ordering::Relaxed);
+                None
+            }
+            _ => None,
+        }
     }
 
     /// The body of `GET {server root}{path}`, where the server root is the
@@ -527,6 +573,7 @@ mod tests {
             http: http_client(reqwest::Client::builder(), read_timeout)?,
             api: Api::Ollama,
             context_window: None,
+            tokenize_supported: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -1189,6 +1236,44 @@ mod tests {
 
         assert_eq!(answering.server_text("/api/ps").await, None);
         assert_eq!(closed.server_text("/api/ps").await, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn count_prompt_tokens_reads_vllm_tokenize_and_caches_404() -> Result<()> {
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_ok = hits.clone();
+        let ok_base = spawn_mock_server(move |path| {
+            hits_ok.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(path, "/tokenize");
+            MockResponse::json("200 OK", r#"{"count": 12345, "max_model_len": 262144}"#)
+        })
+        .await;
+        let ok_client = OllamaClient::openai(&format!("{ok_base}/v1"), None, true)?;
+        let msgs = vec![json!({"role": "user", "content": "hi"})];
+
+        assert_eq!(
+            ok_client.count_prompt_tokens("tigress_cub", &msgs).await,
+            Some(12_345)
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        let missing_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let missing_hits_srv = missing_hits.clone();
+        let missing_base = spawn_mock_server(move |_path| {
+            missing_hits_srv.fetch_add(1, Ordering::SeqCst);
+            MockResponse::text("404 Not Found", "not found")
+        })
+        .await;
+        let missing_client = OllamaClient::openai(&format!("{missing_base}/v1"), None, true)?;
+
+        assert_eq!(missing_client.count_prompt_tokens("m", &msgs).await, None);
+        assert_eq!(missing_client.count_prompt_tokens("m", &msgs).await, None);
+        assert_eq!(
+            missing_hits.load(Ordering::SeqCst),
+            1,
+            "404 disables repeated /tokenize probes"
+        );
         Ok(())
     }
 }

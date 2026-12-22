@@ -29,10 +29,19 @@ pub(crate) struct Sampling {
 }
 
 /// Recommended sampling for each family, keyed by a substring of the
-/// lowercase model name.
-const FAMILY_SAMPLING: [(&str, Sampling); 2] = [
+/// lowercase model name. Tigress Cub is a Gemma 4 fine-tune and inherits the
+/// same Gemma 4 defaults when no explicit temperature is configured.
+const FAMILY_SAMPLING: [(&str, Sampling); 3] = [
     (
         "gemma",
+        Sampling {
+            temperature: Some(1.0),
+            top_p: Some(0.95),
+            top_k: Some(64),
+        },
+    ),
+    (
+        "tigress",
         Sampling {
             temperature: Some(1.0),
             top_p: Some(0.95),
@@ -97,10 +106,12 @@ mod tests {
     #[test]
     fn each_family_gets_its_model_card_sampling() {
         let gemma = Sampling::for_model("Gemma-4-26B-A4B-NVFP4", None);
+        let tigress = Sampling::for_model("tigress_cub", None);
         let qwen = Sampling::for_model("qwen3.6:35b", None);
         let other = Sampling::for_model("llama3.2", None);
 
         assert_eq!((gemma.temperature, gemma.top_k), (Some(1.0), Some(64)));
+        assert_eq!((tigress.temperature, tigress.top_k), (Some(1.0), Some(64)));
         assert_eq!((qwen.temperature, qwen.top_k), (Some(0.6), Some(20)));
         assert_eq!(other, OTHER_SAMPLING);
     }
