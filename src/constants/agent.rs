@@ -163,7 +163,6 @@ ask_user(question, options?, multiple?) - Ask the user a concise question.
 finish(summary) - End the task with the final summary.
 
 Rules:
-- If the request is a general question, explanation, or example that needs no workspace inspection or change, answer directly with one `finish(summary="""...""")` call and do not read files.
 - Use paths relative to the workspace root. Read files before changing them.
 - Edit existing files with `edit_file`; use `write_file` for new files.
 - After editing code in a project with a build or test setup, run the check with `run_command` and verify exit code 0 before finishing.

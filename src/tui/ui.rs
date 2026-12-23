@@ -17,7 +17,7 @@
 use super::app::{App, FocusArea, PickerPurpose};
 use super::choice;
 use super::scroll::{chat_text_width, chat_visible_height};
-use super::selection;
+use super::selection::{self, SelectionPane};
 use super::settings;
 use super::{ScrollMode, wrap_text_to_lines};
 use crate::agent::ContextUse;
@@ -350,6 +350,9 @@ fn render_chat_area(frame: &mut ratatui::Frame, app: &mut App, area: Rect) {
 
 /// Draw the selected transcript text in reverse video.
 fn render_selection(frame: &mut ratatui::Frame, app: &mut App, area: Rect) {
+    if app.selection_pane != SelectionPane::Transcript {
+        return;
+    }
     let Some(selection) = app.selection else {
         return;
     };
@@ -607,8 +610,13 @@ fn suggestion_style(is_selected: bool) -> Style {
     }
 }
 
-/// Render the user input box with wrapped text and scrolling.
-fn render_input_box(frame: &mut ratatui::Frame, app: &App, area: Rect) {
+/// Render the user input box with wrapped text, scrolling, and any active
+/// mouse selection highlight.
+fn render_input_box(frame: &mut ratatui::Frame, app: &mut App, area: Rect) {
+    let scroll = input_scroll_y(app, area);
+    app.last_input_area = Some(area);
+    app.input_scroll = scroll;
+
     let lines: Vec<Line> = wrap_text_to_lines(&app.shown_input(), input_inner_width(area.width))
         .into_iter()
         .map(Line::from)
@@ -633,9 +641,32 @@ fn render_input_box(frame: &mut ratatui::Frame, app: &App, area: Rect) {
                         .right_aligned(),
                 ),
         )
-        .scroll((input_scroll_y(app, area), 0));
+        .scroll((scroll, 0));
 
     frame.render_widget(input_paragraph, area);
+    render_input_selection(frame, app, area, scroll);
+}
+
+/// Draw the selected input-box text in reverse video when the input pane holds
+/// the active selection.
+fn render_input_selection(frame: &mut ratatui::Frame, app: &App, area: Rect, scroll: u16) {
+    if app.selection_pane != SelectionPane::Input {
+        return;
+    }
+    let Some(selection) = app.selection else {
+        return;
+    };
+    let inner = Rect::new(
+        area.x + 1,
+        area.y + 1,
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+    );
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    selection::highlight(frame.buffer_mut(), inner, scroll as usize, selection);
 }
 
 /// Inner width of the input box in character cells (excluding borders).
@@ -1652,6 +1683,53 @@ vllm:kv_cache_usage_perc{engine=\"0\"} 0.34
                 );
             }
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn input_box_selection_highlights_selected_cells_in_reverse_video() -> anyhow::Result<()> {
+        use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::style::Modifier;
+
+        let mut app = app_with_server("http://thor:8079/v1", None);
+        app.input = "copy this prompt".to_string();
+        app.cursor = app.input.len();
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 20))?;
+        terminal.draw(|frame| ui(frame, &mut app))?;
+
+        let area = app.last_input_area.context("input area recorded")?;
+        let y = area.y + 1;
+        let x0 = area.x + 1;
+        let x1 = x0 + 3; // "copy"
+
+        let ev = |kind, column| MouseEvent {
+            kind,
+            column,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(ev(MouseEventKind::Down(MouseButton::Left), x0));
+        app.handle_mouse(ev(MouseEventKind::Drag(MouseButton::Left), x1));
+        app.handle_mouse(ev(MouseEventKind::Up(MouseButton::Left), x1));
+
+        assert_eq!(app.clipboard.as_deref(), Some("copy"));
+
+        terminal.draw(|frame| ui(frame, &mut app))?;
+        let buffer = terminal.backend().buffer();
+        for x in x0..=x1 {
+            assert!(
+                buffer[(x, y)].modifier.contains(Modifier::REVERSED),
+                "cell ({x}, {y}) should be reversed"
+            );
+        }
+        assert!(
+            !buffer[(x1 + 1, y)].modifier.contains(Modifier::REVERSED),
+            "cell past selection should not be reversed"
+        );
 
         Ok(())
     }

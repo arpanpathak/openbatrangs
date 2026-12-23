@@ -820,3 +820,30 @@ fn sandbox_exposes_host_ssh_read_only_and_file_tools_reject_tilde() -> Result<()
     fs::remove_dir_all(ws)?;
     Ok(())
 }
+
+#[test]
+fn xml_attribute_finish_tag_triggers_broken_call_retry_and_recovers() -> Result<()> {
+    let ws = temp_workspace("xml-attr-finish")?;
+    let bad = "Summary prose.\n\n<finish summary=\"\"\"done\"\"\"></finish>";
+    let good = "<calls>\nfinish(summary=\"Clean final answer\");\n</calls>";
+
+    let server = MockOpenAiServer::start(
+        262_144,
+        TokenizeMode::Unsupported,
+        vec![ScriptedReply::text(bad), ScriptedReply::text(good)],
+    )?;
+
+    let run = run_binary(&server, &ws, 4, "Summarize")?;
+    let requests = server.chat_requests();
+
+    assert!(run.success, "stderr: {}", run.stderr);
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1].to_string().contains("<calls>"),
+        "must prompt model to retry using <calls> grammar"
+    );
+    assert!(run.stdout.contains("Clean final answer"), "{}", run.stdout);
+
+    fs::remove_dir_all(ws)?;
+    Ok(())
+}
