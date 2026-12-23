@@ -52,6 +52,16 @@ impl TextPoint {
     }
 }
 
+/// Which pane owns an active mouse press or text selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SelectionPane {
+    /// The scrollable chat transcript.
+    #[default]
+    Transcript,
+    /// The user input textbox at the bottom of the screen.
+    Input,
+}
+
 /// The text between two points of a left-button drag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Selection {

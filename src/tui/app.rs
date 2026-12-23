@@ -4,13 +4,16 @@ use super::block::BlockContent;
 use super::choice::ChoiceState;
 use super::provider::ProviderForm;
 use super::scroll::{chat_text_width, chat_visible_height, is_inside_track};
-use super::selection::{ClipboardProgram, Selection, TextPoint, pipe_text, selected_text};
+use super::selection::{
+    ClipboardProgram, Selection, SelectionPane, TextPoint, pipe_text, selected_text,
+};
 use super::settings::SettingsRow;
 use super::stats::{RemoteServer, StatsTable};
 use super::transcript::{Focus, RowHit, Transcript};
 use super::worker::{forward_job_events, send_event};
 use super::{
     ScrollMode, UiEvent, WorkerHistory, extract_path_from_line, open_in_vim, run_agent_worker,
+    wrap_text_to_lines,
 };
 use crate::agent::{AgentEvent, ContextUse, Question, SeenFiles, TextKind, describe_call};
 use crate::cli::{
@@ -29,6 +32,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::{Position, Rect};
+use ratatui::text::Line;
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -379,14 +383,21 @@ pub(super) struct App {
     pub(super) jobs_started: u64,
     /// Last measured chat area rectangle, used for scrollbar and click math.
     pub(super) last_chat_area: Option<Rect>,
+    /// Last measured input box rectangle, borders included, used for mouse
+    /// text selection inside the input box.
+    pub(super) last_input_area: Option<Rect>,
+    /// Vertical scroll offset of the input box on the last draw.
+    pub(super) input_scroll: u16,
     /// Where the settings dialog was last drawn, borders included, used to
     /// find the row under a click.
     pub(super) last_settings_area: Option<Rect>,
-    /// Where the left button went down in the transcript text, until it is
-    /// released. A press on the scrollbar is not recorded.
+    /// Where the left button went down in the transcript or input box, until
+    /// it is released. A press on the scrollbar is not recorded.
     pub(super) press: Option<Press>,
-    /// Transcript text selected by a left-button drag. It stays highlighted
-    /// after the release, until the next press.
+    /// Which pane owns `selection`.
+    pub(super) selection_pane: SelectionPane,
+    /// Text selected by a left-button drag in `selection_pane`. It stays
+    /// highlighted after the release, until the next press.
     pub(super) selection: Option<Selection>,
     /// Direction to scroll while a drag holds the pointer on the top (-1) or
     /// bottom (1) row of the chat, and the cell it holds.
@@ -486,8 +497,11 @@ impl App {
             current_task: None,
             jobs_started: 0,
             last_chat_area: None,
+            last_input_area: None,
+            input_scroll: 0,
             last_settings_area: None,
             press: None,
+            selection_pane: SelectionPane::Transcript,
             selection: None,
             drag_edge: None,
             drag_edge_ticks: 0,
@@ -1172,27 +1186,63 @@ impl App {
         tx: &mpsc::UnboundedSender<UiEvent>,
     ) {
         match input_action(&key) {
-            InputAction::Cancel => self.cancel_and_clear_input(client, tx),
-            InputAction::Newline => self.insert_newline(),
-            InputAction::Insert(character) => self.insert_char(character),
-            InputAction::Backspace => self.backspace(),
-            InputAction::Delete => self.delete(),
+            InputAction::Cancel => {
+                self.clear_input_selection();
+                self.cancel_and_clear_input(client, tx);
+            }
+            InputAction::Newline => {
+                self.clear_input_selection();
+                self.insert_newline();
+            }
+            InputAction::Insert(character) => {
+                self.clear_input_selection();
+                self.insert_char(character);
+            }
+            InputAction::Backspace => {
+                self.clear_input_selection();
+                self.backspace();
+            }
+            InputAction::Delete => {
+                self.clear_input_selection();
+                self.delete();
+            }
             InputAction::Left => self.move_left(),
             InputAction::Right => self.move_right(),
             InputAction::Home => self.move_home(),
             InputAction::End => self.move_end(),
             InputAction::WordLeft => self.move_word_left(),
             InputAction::WordRight => self.move_word_right(),
-            InputAction::DeleteToStart => self.delete_to_start(),
-            InputAction::DeleteToEnd => self.delete_to_end(),
-            InputAction::DeleteWordBefore => self.delete_word_before(),
-            InputAction::Up => self.move_up(),
-            InputAction::Down => self.move_down(),
+            InputAction::DeleteToStart => {
+                self.clear_input_selection();
+                self.delete_to_start();
+            }
+            InputAction::DeleteToEnd => {
+                self.clear_input_selection();
+                self.delete_to_end();
+            }
+            InputAction::DeleteWordBefore => {
+                self.clear_input_selection();
+                self.delete_word_before();
+            }
+            InputAction::Up => {
+                self.clear_input_selection();
+                self.move_up();
+            }
+            InputAction::Down => {
+                self.clear_input_selection();
+                self.move_down();
+            }
             InputAction::PageUp => self.scroll_chat_page(-1),
             InputAction::PageDown => self.scroll_chat_page(1),
-            InputAction::Complete => self.complete_or_focus_transcript(),
+            InputAction::Complete => {
+                self.clear_input_selection();
+                self.complete_or_focus_transcript();
+            }
             InputAction::ClearSelection => self.selection = None,
-            InputAction::Submit => self.submit_or_continue(client, tx).await,
+            InputAction::Submit => {
+                self.clear_input_selection();
+                self.submit_or_continue(client, tx).await;
+            }
             InputAction::Nothing => {}
         }
     }
@@ -1410,8 +1460,46 @@ impl App {
         }
     }
 
+    /// Clear an active selection when it belongs to the input box.
+    fn clear_input_selection(&mut self) {
+        if self.selection_pane == SelectionPane::Input {
+            self.selection = None;
+        }
+    }
+
+    /// Inner text rectangle of the input box (excluding its 1-cell border).
+    fn input_inner_area(&self) -> Option<Rect> {
+        let area = self.last_input_area?;
+        let inner = Rect::new(
+            area.x + 1,
+            area.y + 1,
+            area.width.saturating_sub(2),
+            area.height.saturating_sub(2),
+        );
+
+        (inner.width > 0 && inner.height > 0).then_some(inner)
+    }
+
+    /// Wrapped input-box point under screen `cell`, clamped to the inner area.
+    fn input_text_point(&self, cell: Position) -> TextPoint {
+        let inner = self.input_inner_area().unwrap_or_default();
+        let row_on_screen = cell
+            .y
+            .saturating_sub(inner.y)
+            .min(inner.height.saturating_sub(1));
+        let column = cell
+            .x
+            .saturating_sub(inner.x)
+            .min(inner.width.saturating_sub(1));
+
+        TextPoint {
+            row: self.input_scroll as usize + row_on_screen as usize,
+            column,
+        }
+    }
+
     /// A left press clears the selection, then jumps on the scrollbar or
-    /// starts a click or a selection in the text.
+    /// starts a click or a selection in either the input box or the transcript.
     fn press_at(&mut self, cell: Position) {
         self.selection = None;
         self.press = None;
@@ -1420,7 +1508,28 @@ impl App {
             return;
         }
 
+        if self
+            .input_inner_area()
+            .is_some_and(|inner| inner.contains(cell))
+        {
+            self.focus_area = FocusArea::Input;
+            self.selection_pane = SelectionPane::Input;
+            self.press = Some(Press {
+                pane: SelectionPane::Input,
+                cell,
+                point: self.input_text_point(cell),
+            });
+            return;
+        }
+
+        let in_chat = self.last_chat_area.is_none_or(|area| area.contains(cell));
+        if !in_chat {
+            return;
+        }
+
+        self.selection_pane = SelectionPane::Transcript;
         self.press = Some(Press {
+            pane: SelectionPane::Transcript,
             cell,
             point: self.text_point(cell),
         });
@@ -1439,6 +1548,15 @@ impl App {
         // rows shift `text_point(cell)` under an unmoving pointer, which
         // would turn a normal click-to-expand into a full-block selection.
         if cell == press.cell && self.selection.is_none() {
+            return;
+        }
+
+        if press.pane == SelectionPane::Input {
+            let cursor = self.input_text_point(cell);
+            self.selection = (cursor != press.point).then_some(Selection {
+                anchor: press.point,
+                cursor,
+            });
             return;
         }
 
@@ -1510,9 +1628,10 @@ impl App {
             return;
         };
 
-        match self.selection {
-            Some(selection) => self.copy_selection(selection),
-            None => self.click_transcript(press.cell.y),
+        match (self.selection, press.pane) {
+            (Some(selection), _) => self.copy_selection(selection),
+            (None, SelectionPane::Transcript) => self.click_transcript(press.cell.y),
+            (None, SelectionPane::Input) => {}
         }
     }
 
@@ -1520,7 +1639,10 @@ impl App {
     /// it on the desktop clipboard and in tmux's buffer when they are there,
     /// and say how much was copied. The highlight stays until the next press.
     fn copy_selection(&mut self, selection: Selection) {
-        let text = self.selection_text(selection);
+        let text = match self.selection_pane {
+            SelectionPane::Transcript => self.selection_text(selection),
+            SelectionPane::Input => self.input_selection_text(selection),
+        };
         let count = text.chars().count();
         let is_on_desktop = self
             .desktop_clipboard
@@ -1530,6 +1652,24 @@ impl App {
 
         self.status = copy_status(count, is_on_desktop, is_in_tmux);
         self.clipboard = Some(text);
+    }
+
+    /// The text of `selection`, read from the wrapped input box contents.
+    fn input_selection_text(&self, selection: Selection) -> String {
+        let width = self
+            .input_inner_area()
+            .map_or(1, |inner| inner.width)
+            .max(1);
+        let first = selection.anchor.min(selection.cursor).row;
+        let last = selection.anchor.max(selection.cursor).row;
+        let lines: Vec<Line<'static>> = wrap_text_to_lines(&self.shown_input(), width as usize)
+            .into_iter()
+            .skip(first)
+            .take(last - first + 1)
+            .map(Line::from)
+            .collect();
+
+        selected_text(lines, first, width, selection)
     }
 
     /// The text of `selection`, read from the transcript, so rows that are
@@ -1605,9 +1745,11 @@ impl App {
     pub(super) fn sync_transcript_scroll(&mut self) {
         let dropped_rows = self.transcript.take_dropped_rows();
         self.chat_scroll_offset = self.chat_scroll_offset.saturating_sub(dropped_rows);
-        self.selection = self
-            .selection
-            .map(|selection| selection.moved_up(dropped_rows));
+        if self.selection_pane == SelectionPane::Transcript {
+            self.selection = self
+                .selection
+                .map(|selection| selection.moved_up(dropped_rows));
+        }
 
         if self.transcript.take_reattached() {
             self.scroll_mode = ScrollMode::Follow;
@@ -2076,12 +2218,14 @@ fn copy_status(count: usize, is_on_desktop: bool, is_in_tmux: bool) -> String {
 /// pass it to the outer terminal's clipboard.
 const TMUX: &[&str] = &["load-buffer", "-w", "-"];
 
-/// Where the left button went down in the transcript.
+/// Where the left button went down in the transcript or input box.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Press {
+    /// Which pane received the left-button press.
+    pub(super) pane: SelectionPane,
     /// Screen cell of the press.
     pub(super) cell: Position,
-    /// Transcript point under that cell when it was pressed.
+    /// Text point under that cell when it was pressed.
     pub(super) point: TextPoint,
 }
 
@@ -4293,5 +4437,58 @@ mod model_summary_tests {
         });
 
         assert_eq!(app.last_action, "calling read_file");
+    }
+
+    #[test]
+    fn dragging_in_input_box_selects_and_copies_input_text() {
+        let mut app = App::new(
+            &Cli::parse_from(["openbatrangs"]),
+            Arc::new(Mutex::new(None)),
+        );
+        app.last_chat_area = Some(Rect::new(0, 0, 60, 15));
+        app.last_input_area = Some(Rect::new(0, 16, 60, 5));
+        app.notice("transcript bottom line".to_string());
+        app.input = "hello ironwooda world".to_string();
+        app.cursor = app.input.len();
+
+        let event = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        // Inner input starts at (x=1, y=17); "ironwooda" is columns 6..=14.
+        app.handle_mouse(event(MouseEventKind::Down(MouseButton::Left), 7, 17));
+        app.handle_mouse(event(MouseEventKind::Drag(MouseButton::Left), 15, 17));
+        app.handle_mouse(event(MouseEventKind::Up(MouseButton::Left), 15, 17));
+
+        assert_eq!(app.selection_pane, SelectionPane::Input);
+        assert_eq!(app.clipboard.as_deref(), Some("ironwooda"));
+        assert!(app.selection.is_some());
+    }
+
+    #[test]
+    fn clicking_outside_chat_and_input_does_not_select_transcript() {
+        let mut app = App::new(
+            &Cli::parse_from(["openbatrangs"]),
+            Arc::new(Mutex::new(None)),
+        );
+        app.last_chat_area = Some(Rect::new(0, 0, 60, 15));
+        app.last_input_area = Some(Rect::new(0, 17, 60, 5));
+        app.notice("bottom chat line".to_string());
+
+        let event = |kind, column, row| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        // Row 15 is the status bar between chat and input.
+        app.handle_mouse(event(MouseEventKind::Down(MouseButton::Left), 2, 15));
+        app.handle_mouse(event(MouseEventKind::Drag(MouseButton::Left), 12, 15));
+        app.handle_mouse(event(MouseEventKind::Up(MouseButton::Left), 12, 15));
+
+        assert_eq!(app.selection, None);
+        assert_eq!(app.clipboard, None);
     }
 }

@@ -45,8 +45,10 @@ impl App {
         self.leave_follow_mode();
 
         if self.reaches_unloaded_history(delta) {
-            // Rows loaded above renumber the rows the selection names.
-            self.selection = None;
+            // Rows loaded above renumber transcript rows the selection names.
+            if self.selection_pane == super::selection::SelectionPane::Transcript {
+                self.selection = None;
+            }
             self.transcript.load_older(BLOCK_LOAD_CHUNK);
             self.chat_scroll_offset = 0;
             return;

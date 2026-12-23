@@ -33,15 +33,17 @@ pub(super) fn has_calls_marker(text: &str) -> bool {
 }
 
 /// Whether `text` holds valid LL(1) tool calls outside `<calls>...</calls>`:
-/// either wrapped in another XML-style tag (such as `<read_file_cont>`) or
-/// written alone without surrounding prose.
+/// wrapped in another XML-style tag (such as `<read_file_cont>`), written in
+/// XML-attribute style (such as `<finish summary="...">`), or written alone
+/// without surrounding text.
 ///
-/// Prose that merely mentions a tool signature inline returns `false`.
+/// Ordinary text that merely mentions a tool signature inline returns `false`.
 pub(super) fn has_tool_call_outside_calls_block(text: &str) -> bool {
     let trimmed = text.trim();
     let stripped = super::tool::strip_code_fence(trimmed).trim();
 
-    parses_only_calls(stripped) || xml_tag_bodies(trimmed).any(parses_only_calls)
+    parses_only_calls(stripped)
+        || xml_tags(trimmed).any(|(tag, rest)| is_xml_tool_invocation(tag, rest))
 }
 
 /// Whether `input` parses completely from start to end as one or more valid
@@ -50,12 +52,28 @@ fn parses_only_calls(input: &str) -> bool {
     !input.is_empty() && Parser::new(input).parse_calls_until_end().is_some()
 }
 
-/// Lazy iterator over the trimmed bodies of `<tag>...</tag>` (or unclosed
-/// `<tag>...`) blocks with valid XML-style tag names in `text`.
-fn xml_tag_bodies(text: &str) -> impl Iterator<Item = &str> {
+/// Lazy iterator over `(tag_content, remaining_text)` for every `<...>` in
+/// `text`.
+fn xml_tags(text: &str) -> impl Iterator<Item = (&str, &str)> {
     std::iter::successors(next_xml_tag(text), |(_, rest)| next_xml_tag(rest))
-        .filter(|(tag, _)| is_xml_tag_name(tag))
-        .map(|(tag, rest)| xml_tag_body(tag, rest))
+}
+
+/// Whether an XML tag `<tag>` with trailing text `rest` is a tool call outside
+/// `<calls>`: either an XML-attribute tool tag such as `<finish summary="...">`
+/// or a tag wrapping LL(1) tool calls such as `<read_file_cont>...</read_file_cont>`.
+fn is_xml_tool_invocation(tag: &str, rest: &str) -> bool {
+    is_xml_attr_tool_tag(tag)
+        || (is_xml_tag_name(tag) && parses_only_calls(xml_tag_body(tag, rest)))
+}
+
+/// Whether `tag` begins with a known [`ToolName`] followed by an attribute
+/// assignment (`name key=...`), such as `finish summary="""..."""`.
+fn is_xml_attr_tool_tag(tag: &str) -> bool {
+    let Some((name, attrs)) = tag.trim().split_once(char::is_whitespace) else {
+        return false;
+    };
+
+    ToolName::parse(name).is_some() && attrs.contains('=')
 }
 
 /// Find the next `<tag>` in `text`, returning `(tag, remaining_text)`.
@@ -527,11 +545,13 @@ edit_file(path="parser.rs", old_string="</calls>", new_string="</calls>",);
     #[test]
     fn detects_tool_calls_outside_calls_block_without_false_positives() {
         let wrapped = "<read_file_cont>\nread_file(path=\"gpu-accelerated-kubernetes/src/01-informers.md\", offset=340, limit=100);\n</read_file_cont>";
+        let xml_finish = "Prose.\n\n<finish summary=\"\"\"done\"\"\"></finish>";
         let standalone = "read_file(path=\"src/main.rs\", offset=1, limit=50);";
         let fenced = "```\nlist_files(path=\".\");\n```";
         let unclosed = "<call>\nread_file(path=\"src/main.rs\");";
 
         assert!(has_tool_call_outside_calls_block(wrapped));
+        assert!(has_tool_call_outside_calls_block(xml_finish));
         assert!(has_tool_call_outside_calls_block(standalone));
         assert!(has_tool_call_outside_calls_block(fenced));
         assert!(has_tool_call_outside_calls_block(unclosed));

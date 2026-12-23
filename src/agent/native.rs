@@ -1498,12 +1498,6 @@ fn system_prompt() -> String {
 
 /// The opening messages: the stored conversation plus the new task when
 /// resuming, or the fresh system + task pair otherwise.
-///
-/// When the stored conversation ended with a completed prior task (an answer
-/// or a `finish` acknowledgement), the appended user message carries an
-/// explicit task-boundary header so the model does not re-answer completed
-/// clauses from earlier tasks. Interrupted runs and `ask_user` replies keep
-/// the raw user message.
 fn seed_messages(
     config: &AgentConfig,
     opening: &Opening,
@@ -1513,25 +1507,8 @@ fn seed_messages(
         return fresh_messages(config, opening);
     };
 
-    let next_user = match prior_run_completed(&messages) {
-        true => format!(
-            "New task (earlier tasks in this conversation are complete; address only this new request unless asked to revisit earlier items):\n{}",
-            opening.task
-        ),
-        false => opening.task.to_string(),
-    };
-    messages.push(Message::User(next_user));
+    messages.push(Message::User(opening.task.to_string()));
     messages
-}
-
-/// Whether `messages` ended with a completed prior task rather than an
-/// interrupted tool turn or an `ask_user` question.
-fn prior_run_completed(messages: &[Message]) -> bool {
-    match messages.last() {
-        Some(Message::Assistant { calls, .. }) => calls.is_empty(),
-        Some(Message::Tool { content, .. }) => content == "acknowledged",
-        _ => false,
-    }
 }
 
 /// The system prompt and initial user turn for a fresh run.
@@ -4553,7 +4530,7 @@ mod tests {
     }
 
     #[test]
-    fn completed_prior_run_frames_follow_up_with_new_task_boundary() {
+    fn resumed_conversation_keeps_user_follow_up_verbatim() {
         let prior = vec![
             json!({"role": "system", "content": "rules"}),
             json!({"role": "user", "content": "Task:\nDeploy to Orange Pi"}),
@@ -4564,24 +4541,16 @@ mod tests {
         ];
         let config = test_config(Path::new("/tmp"), 4);
         let opening = Opening {
-            task: "Is the IR identical across vendors?",
+            task: "Explain the graphics rendering possibilities in detail.",
             earlier: "",
             think: true,
         };
 
         let messages = seed_messages(&config, &opening, Some(prior));
-        let last = messages
-            .last()
-            .map(|m| format!("{m:?}"))
-            .unwrap_or_default();
 
-        assert!(
-            last.contains("New task (earlier tasks in this conversation are complete"),
-            "{last}"
-        );
-        assert!(
-            last.contains("Is the IR identical across vendors?"),
-            "{last}"
-        );
+        assert!(matches!(
+            messages.last(),
+            Some(Message::User(text)) if text == opening.task
+        ));
     }
 }
