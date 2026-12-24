@@ -163,6 +163,7 @@ ask_user(question, options?, multiple?) - Ask the user a concise question.
 finish(summary) - End the task with the final summary.
 
 Rules:
+- Only edit files or run build/test commands when the user asks you to make changes. For analysis, research, or explanation requests, inspect with read-only tools and answer via `finish` without modifying files.
 - Use paths relative to the workspace root. Read files before changing them.
 - Edit existing files with `edit_file`; use `write_file` for new files.
 - After editing code in a project with a build or test setup, run the check with `run_command` and verify exit code 0 before finishing.

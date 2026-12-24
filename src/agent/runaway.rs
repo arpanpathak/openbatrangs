@@ -21,17 +21,84 @@ const LONG_MAX_PIECE_BYTES: usize = 512;
 /// (`33..=512` bytes) as a loop.
 const LONG_MIN_REPEATS: usize = 4;
 
+/// Minimum consecutive completed lines sharing a long common prefix to
+/// classify a semi-repetitive template loop (such as `Finished release profile
+/// ... target(s) for <varying-word>`).
+const TEMPLATE_LOOP_LINES: usize = 12;
+
+/// Minimum common line-prefix length in bytes when the prefix also covers at
+/// least [`TEMPLATE_MIN_PREFIX_PERCENT`] of the shortest line in the window.
+const TEMPLATE_MIN_PREFIX_BYTES: usize = 32;
+
+/// Common line-prefix length in bytes that triggers unconditionally across
+/// [`TEMPLATE_LOOP_LINES`] consecutive lines.
+const TEMPLATE_STRONG_PREFIX_BYTES: usize = 48;
+
+/// Minimum share of the shortest line in the window covered by the common
+/// prefix for [`TEMPLATE_MIN_PREFIX_BYTES`] to trigger.
+const TEMPLATE_MIN_PREFIX_PERCENT: usize = 55;
+
 /// Whether `text` ends in a short periodic loop (`1..=32` bytes over the last
-/// [`LOOP_BYTES`] bytes) or a repeated longer unit (`33..=512` bytes repeated
-/// at least [`LONG_MIN_REPEATS`] consecutive times spanning at least
-/// [`LOOP_BYTES`] bytes).
+/// [`LOOP_BYTES`] bytes), a repeated longer unit (`33..=512` bytes repeated at
+/// least [`LONG_MIN_REPEATS`] consecutive times spanning at least
+/// [`LOOP_BYTES`] bytes), or a degenerate template list of
+/// [`TEMPLATE_LOOP_LINES`] consecutive lines sharing a long fixed prefix.
 pub(super) fn ends_in_a_loop(text: &str) -> bool {
     let bytes = text.as_bytes();
     if bytes.len() < LOOP_BYTES {
         return false;
     }
 
-    has_short_loop(bytes) || has_long_loop(bytes)
+    has_short_loop(bytes) || has_long_loop(bytes) || has_repeated_line_prefix(text)
+}
+
+/// Whether the final [`TEMPLATE_LOOP_LINES`] completed non-empty lines all
+/// begin with the same long fixed prefix, catching semi-repetitive list loops
+/// where only a short trailing suffix changes on each line.
+fn has_repeated_line_prefix(text: &str) -> bool {
+    let completed = match text.rfind('\n') {
+        Some(pos) => &text[..pos],
+        None => return false,
+    };
+
+    let mut window: [&str; TEMPLATE_LOOP_LINES] = [""; TEMPLATE_LOOP_LINES];
+    let mut count = 0;
+    for line in completed.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        window[count] = trimmed;
+        count += 1;
+        if count == TEMPLATE_LOOP_LINES {
+            break;
+        }
+    }
+
+    if count < TEMPLATE_LOOP_LINES {
+        return false;
+    }
+
+    let first = window[0].as_bytes();
+    let mut prefix_len = first.len();
+    let mut min_len = first.len();
+
+    for line in &window[1..] {
+        let bytes = line.as_bytes();
+        min_len = min_len.min(bytes.len());
+        prefix_len = first
+            .iter()
+            .zip(bytes)
+            .take(prefix_len)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if prefix_len < TEMPLATE_MIN_PREFIX_BYTES {
+            return false;
+        }
+    }
+
+    prefix_len >= TEMPLATE_STRONG_PREFIX_BYTES
+        || prefix_len * 100 >= min_len.max(1) * TEMPLATE_MIN_PREFIX_PERCENT
 }
 
 /// Whether the final [`LOOP_BYTES`] bytes repeat a unit of `1..=32` bytes.
@@ -92,6 +159,33 @@ mod tests {
     }
 
     #[test]
+    fn a_semi_repetitive_line_template_loop_is_detected() {
+        let targets = [
+            "dev-dependencies",
+            "all-targets",
+            "binaries",
+            "benchmarks",
+            "examples",
+            "doc-tests",
+            "doc-test-tests",
+            "doctests",
+            "ironwooda",
+            "tests",
+            "libraries",
+            "std",
+            "doc-rustdoc-dev",
+        ];
+        let mut loop_text = String::from("Verification:\n");
+        for target in targets {
+            loop_text.push_str(&format!(
+                "Finished release profile [unoptimized + debug] target(s) for {target}\n"
+            ));
+        }
+
+        assert!(ends_in_a_loop(&loop_text));
+    }
+
+    #[test]
     fn ordinary_or_short_text_is_not_a_loop() {
         let prose = "The parser reads one line at a time and keeps the open block. "
             .chars()
@@ -100,10 +194,14 @@ mod tests {
             .collect::<String>()
             + " Then it writes the HTML for the block it closed.";
         let over_limit = "x".repeat(512) + "y";
+        let imports = (0..20)
+            .map(|i| format!("use crate::module_{i}::SomeLongTypeName{i};\n"))
+            .collect::<String>();
 
         assert!(!ends_in_a_loop(&"^".repeat(399)));
         assert!(!ends_in_a_loop(&format!("{}!", "^".repeat(500))));
         assert!(!ends_in_a_loop(&prose));
         assert!(!ends_in_a_loop(&over_limit.repeat(4)));
+        assert!(!ends_in_a_loop(&imports));
     }
 }

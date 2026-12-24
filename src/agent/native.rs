@@ -18,8 +18,8 @@
 
 use super::Question;
 use super::calls_grammar::{
-    CALLS_CLOSE, CALLS_OPEN, has_calls_marker, has_tool_call_outside_calls_block,
-    parse_calls_blocks,
+    CALLS_CLOSE, CALLS_OPEN, first_call_offset, has_calls_marker, has_malformed_tool_call,
+    parse_calls_blocks, parse_recovered_calls,
 };
 use super::context::{
     context_use, context_use_tokens, max_prompt_chars, max_prompt_tokens, truncate_chars,
@@ -110,6 +110,8 @@ struct CallOutcome {
     question: Option<Question>,
     /// Whether any tool call in this turn failed or was rejected.
     had_failure: bool,
+    /// Whether the user explicitly aborted a confirmation prompt in this turn.
+    was_aborted: bool,
 }
 
 impl CallOutcome {
@@ -165,9 +167,9 @@ fn is_terse_summary(summary: &str) -> bool {
     )
 }
 
-/// Prose written before the first `<calls>` block, if any.
+/// Prose written before the first `<calls>` block or recovered XML tool tag.
 fn prose_before_calls(content: &str) -> &str {
-    match content.find(CALLS_OPEN) {
+    match first_call_offset(content) {
         Some(open) => &content[..open],
         None => "",
     }
@@ -1096,7 +1098,19 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         });
 
         for call in &calls {
+            if outcome.was_aborted {
+                self.record(Message::Tool {
+                    id: call.id.clone(),
+                    content: "Tool skipped: earlier tool call in this turn was aborted by user."
+                        .to_string(),
+                });
+                continue;
+            }
             self.execute_one(call, &mut outcome).await;
+        }
+
+        if outcome.was_aborted {
+            return Ok(self.done());
         }
 
         if outcome.had_failure && outcome.summary.is_some() {
@@ -1227,6 +1241,7 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
             self.repeat_guard.record_progress();
         }
         outcome.had_failure |= !report.success;
+        outcome.was_aborted |= report.was_aborted;
         self.finish_gate
             .record_tool_result(&tool, &report.output, files_changed);
 
@@ -1368,9 +1383,8 @@ fn needs_exact_token_count(estimated: u64, limit: u64, num_ctx: u64) -> bool {
 /// text with a tool-call marker or tool calls outside `<calls>...</calls>` is
 /// a broken call, and other text is the answer.
 fn state_for_text(text: String) -> State {
-    let has_marker = has_calls_marker(&text)
-        || has_raw_call_marker(&text)
-        || has_tool_call_outside_calls_block(&text);
+    let has_marker =
+        has_calls_marker(&text) || has_raw_call_marker(&text) || has_malformed_tool_call(&text);
 
     match (text.trim().is_empty(), has_marker) {
         (true, _) => State::EmptyTurn,
@@ -1897,6 +1911,13 @@ fn parse_text_tool_calls(content: &str) -> Vec<Invocation> {
         return calls;
     }
 
+    if !has_calls_marker(content) {
+        let recovered = recovered_grammar_invocations(content);
+        if !recovered.is_empty() {
+            return recovered;
+        }
+    }
+
     if let Some(invocation) = serde_json::from_str::<Value>(strip_code_fence(content))
         .ok()
         .and_then(|value| text_invocation(&value))
@@ -1930,7 +1951,20 @@ fn gemma_invocations(content: &str) -> Vec<Invocation> {
 /// Every complete LL(1) `<calls> name(param="value"); </calls>` tool call in
 /// `content`.
 fn calls_grammar_invocations(content: &str) -> Vec<Invocation> {
-    parse_calls_blocks(content)
+    parsed_to_invocations(parse_calls_blocks(content))
+}
+
+/// Valid tool calls recovered from unambiguous XML or standalone LL(1) syntax
+/// when a model omitted the `<calls>...</calls>` wrapper.
+fn recovered_grammar_invocations(content: &str) -> Vec<Invocation> {
+    parsed_to_invocations(parse_recovered_calls(content))
+}
+
+/// Convert typed `(ToolName, Map)` pairs into wire [`Invocation`] values.
+fn parsed_to_invocations(
+    parsed: Vec<(super::tool::ToolName, serde_json::Map<String, Value>)>,
+) -> Vec<Invocation> {
+    parsed
         .into_iter()
         .map(|(tool_name, arguments)| Invocation {
             id: String::new(),
@@ -4552,5 +4586,62 @@ mod tests {
             messages.last(),
             Some(Message::User(text)) if text == opening.task
         ));
+    }
+
+    #[tokio::test]
+    async fn aborting_tool_confirmation_stops_remaining_calls_and_ends_run() -> Result<()> {
+        let root = crate::test_support::unique_temp_dir("openbatrangs-abort-stop");
+        let mut config = test_config(&root, 4);
+        config.should_confirm = true;
+
+        let reply = concat!(
+            "<calls>\n",
+            "run_command(command=\"echo first\");\n",
+            "write_file(path=\"never.txt\", content=\"nope\");\n",
+            "</calls>"
+        );
+        let (url, server) =
+            serve_and_record(vec![Reply::openai_stream(&[text_delta(reply)])]).await?;
+        let client = OllamaClient::openai(&url, None, true)?;
+        let mut reporter = RecordingReporter::default();
+        let mut confirmer = FixedConfirmer::new(false);
+        let mut sink = RecordingSink::default();
+        let continuation = RunContinuation {
+            sink: Some(&mut sink),
+            ..RunContinuation::default()
+        };
+
+        run_native_agent(
+            &config,
+            &client,
+            "m",
+            "analyze only",
+            Some(continuation),
+            &mut reporter,
+            &mut confirmer,
+        )
+        .await?;
+
+        let requests = server.await??;
+        assert_eq!(
+            requests.len(),
+            1,
+            "user abort must stop the loop immediately without starting another step"
+        );
+        assert_eq!(
+            confirmer.prompts.len(),
+            1,
+            "remaining mutating calls in the same turn must be skipped after abort"
+        );
+        assert!(!root.join("never.txt").exists());
+        let saved = sink.snapshots.last().cloned().unwrap_or_default();
+        assert_eq!(
+            saved.iter().filter(|m| m["role"] == "tool").count(),
+            2,
+            "both tool call IDs must have balanced tool results in saved history"
+        );
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 }
