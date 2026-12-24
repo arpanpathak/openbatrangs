@@ -110,6 +110,8 @@ struct CallOutcome {
     question: Option<Question>,
     /// Whether any tool call in this turn failed or was rejected.
     had_failure: bool,
+    /// Whether the user aborted a confirmation prompt in this turn.
+    was_aborted: bool,
 }
 
 impl CallOutcome {
@@ -1096,7 +1098,19 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         });
 
         for call in &calls {
+            if outcome.was_aborted {
+                self.record(Message::Tool {
+                    id: call.id.clone(),
+                    content: "Tool skipped: earlier tool call in this turn was aborted by user."
+                        .to_string(),
+                });
+                continue;
+            }
             self.execute_one(call, &mut outcome).await;
+        }
+
+        if outcome.was_aborted {
+            return Ok(self.done());
         }
 
         if outcome.had_failure && outcome.summary.is_some() {
@@ -1227,6 +1241,7 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
             self.repeat_guard.record_progress();
         }
         outcome.had_failure |= !report.success;
+        outcome.was_aborted |= report.was_aborted;
         self.finish_gate
             .record_tool_result(&tool, &report.output, files_changed);
 
@@ -4552,5 +4567,50 @@ mod tests {
             messages.last(),
             Some(Message::User(text)) if text == opening.task
         ));
+    }
+
+    #[tokio::test]
+    async fn aborting_tool_confirmation_stops_remaining_calls_and_ends_run() -> Result<()> {
+        let root = crate::test_support::unique_temp_dir("openbatrangs-abort-stop");
+        let mut config = test_config(&root, 4);
+        config.should_confirm = true;
+
+        let reply = concat!(
+            "<calls>\n",
+            "run_command(command=\"echo first\");\n",
+            "write_file(path=\"never.txt\", content=\"nope\");\n",
+            "</calls>"
+        );
+        let (url, server) =
+            serve_and_record(vec![Reply::openai_stream(&[text_delta(reply)])]).await?;
+        let client = OllamaClient::openai(&url, None, true)?;
+        let mut reporter = RecordingReporter::default();
+        let mut confirmer = FixedConfirmer::new(false);
+        let mut sink = RecordingSink::default();
+        let continuation = RunContinuation {
+            sink: Some(&mut sink),
+            ..RunContinuation::default()
+        };
+
+        run_native_agent(
+            &config,
+            &client,
+            "m",
+            "analyze only",
+            Some(continuation),
+            &mut reporter,
+            &mut confirmer,
+        )
+        .await?;
+
+        let requests = server.await??;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(confirmer.prompts.len(), 1);
+        assert!(!root.join("never.txt").exists());
+        let saved = sink.snapshots.last().cloned().unwrap_or_default();
+        assert_eq!(saved.iter().filter(|m| m["role"] == "tool").count(), 2);
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 }

@@ -360,6 +360,7 @@ impl App {
         };
 
         self.run_config.temperature = temperature;
+        self.save_provider_settings();
         self.notice(format!("Temperature: {}", temperature_label(temperature)));
     }
 
@@ -734,6 +735,33 @@ mod tests {
                 .text()
                 .contains("Temperature: auto (model card)")
         );
+    }
+
+    #[test]
+    fn temperature_command_persists_to_provider_config() -> anyhow::Result<()> {
+        let dir = crate::test_support::unique_temp_dir("openbatrangs-temp-persist");
+        let config_path = dir.join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[thor]\nurl = \"http://localhost:8080/v1\"\nthink = true\ntemperature = 1.0\n",
+        )?;
+
+        let cli = crate::cli::Cli::parse_from(["openbatrangs"]);
+        let mut app = App::new(&cli, Arc::new(Mutex::new(None)));
+        app.config_path = config_path.clone();
+        app.provider = Some("thor".to_string());
+        app.run_config.temperature = Some(1.0);
+
+        app.handle_temperature_command("auto");
+        let after_auto = std::fs::read_to_string(&config_path)?;
+        assert!(after_auto.contains("temperature = \"auto\""));
+
+        app.handle_temperature_command("0.6");
+        let after_set = std::fs::read_to_string(&config_path)?;
+        assert!(after_set.contains("temperature = 0.6"));
+
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

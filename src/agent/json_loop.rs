@@ -409,6 +409,10 @@ impl<R: Reporter, C: Confirmer> JsonRun<'_, R, C> {
         });
         self.messages.push(message(Role::User, &tool_result));
 
+        if report.was_aborted {
+            return Ok(State::Done);
+        }
+
         self.repeat_guard.allow(State::Ask)
     }
 
