@@ -379,23 +379,18 @@ fn run_binary(
 // ============================================================================
 
 #[test]
-fn hallucinated_xml_wrapper_read_file_cont_is_rejected_and_retried() -> Result<()> {
+fn hallucinated_xml_wrapper_read_file_cont_executes_and_canonicalizes_history() -> Result<()> {
     let ws = temp_workspace("read-file-cont")?;
     fs::write(ws.join("doc.md"), "line 1\nline 2\n")?;
 
-    let bad =
+    let wrapped =
         "<read_file_cont>\nread_file(path=\"doc.md\", offset=1, limit=10);\n</read_file_cont>";
-    let good = "<calls>\nread_file(path=\"doc.md\", offset=1, limit=10);\n</calls>";
     let done = "<calls>\nfinish(summary=\"Read doc.md cleanly.\");\n</calls>";
 
     let server = MockOpenAiServer::start(
         262_144,
         TokenizeMode::Unsupported,
-        vec![
-            ScriptedReply::text(bad),
-            ScriptedReply::text(good),
-            ScriptedReply::text(done),
-        ],
+        vec![ScriptedReply::text(wrapped), ScriptedReply::text(done)],
     )?;
 
     let run = run_binary(&server, &ws, 6, "Inspect doc.md")?;
@@ -404,12 +399,13 @@ fn hallucinated_xml_wrapper_read_file_cont_is_rejected_and_retried() -> Result<(
     assert!(run.success, "stderr: {}", run.stderr);
     assert_eq!(
         requests.len(),
-        3,
-        "bad wrapper must trigger retry, not finish"
+        2,
+        "valid wrapped call should execute directly without wasting a retry turn"
     );
+    let second_req = requests[1].to_string();
     assert!(
-        requests[1].to_string().contains("could not be read"),
-        "retry must send BROKEN_CALL_NOTE"
+        second_req.contains("line 1") && second_req.contains("<calls>"),
+        "tool must have executed and history must be canonicalized to <calls>: {second_req}"
     );
     assert!(
         run.stdout.contains("Read doc.md cleanly."),
@@ -426,12 +422,12 @@ fn hallucinated_xml_wrapper_read_file_cont_is_rejected_and_retried() -> Result<(
 }
 
 #[test]
-fn tool_call_without_calls_wrapper_is_rejected_and_retried() -> Result<()> {
+fn tool_call_without_calls_wrapper_executes_directly() -> Result<()> {
     let ws = temp_workspace("no-wrapper-call")?;
     fs::write(ws.join("a.txt"), "hello\n")?;
 
     let call = "read_file(path=\"a.txt\");";
-    let fixed = "<calls>\nfinish(summary=\"Recovered after retry.\");\n</calls>";
+    let fixed = "<calls>\nfinish(summary=\"Read a.txt directly.\");\n</calls>";
 
     let server = MockOpenAiServer::start(
         262_144,
@@ -440,10 +436,12 @@ fn tool_call_without_calls_wrapper_is_rejected_and_retried() -> Result<()> {
     )?;
 
     let run = run_binary(&server, &ws, 5, "Read a.txt")?;
+    let requests = server.chat_requests();
 
     assert!(run.success, "stderr: {}", run.stderr);
-    assert_eq!(server.chat_requests().len(), 2);
-    assert!(run.stdout.contains("Recovered after retry."));
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].to_string().contains("hello"));
+    assert!(run.stdout.contains("Read a.txt directly."));
 
     fs::remove_dir_all(ws)?;
     Ok(())
@@ -822,27 +820,130 @@ fn sandbox_exposes_host_ssh_read_only_and_file_tools_reject_tilde() -> Result<()
 }
 
 #[test]
-fn xml_attribute_finish_tag_triggers_broken_call_retry_and_recovers() -> Result<()> {
+fn xml_attribute_finish_tag_finishes_cleanly_in_one_step() -> Result<()> {
     let ws = temp_workspace("xml-attr-finish")?;
-    let bad = "Summary prose.\n\n<finish summary=\"\"\"done\"\"\"></finish>";
-    let good = "<calls>\nfinish(summary=\"Clean final answer\");\n</calls>";
+    let reply = "Summary text.\n\n<finish summary=\"\"\"done\"\"\"></finish>";
 
     let server = MockOpenAiServer::start(
         262_144,
         TokenizeMode::Unsupported,
-        vec![ScriptedReply::text(bad), ScriptedReply::text(good)],
+        vec![ScriptedReply::text(reply)],
     )?;
 
     let run = run_binary(&server, &ws, 4, "Summarize")?;
     let requests = server.chat_requests();
 
     assert!(run.success, "stderr: {}", run.stderr);
+    assert_eq!(requests.len(), 1);
+    assert!(run.stdout.contains("Summary text."), "{}", run.stdout);
+    assert!(!run.stdout.contains("✅ <finish"), "{}", run.stdout);
+
+    fs::remove_dir_all(ws)?;
+    Ok(())
+}
+
+#[test]
+fn xml_kv_and_function_parameter_tags_execute_directly() -> Result<()> {
+    let ws = temp_workspace("xml-tool-calls")?;
+    fs::write(ws.join("a.txt"), "ALPHA_CONTENT\n")?;
+    fs::write(ws.join("b.txt"), "BETA_CONTENT\n")?;
+
+    let xml_kv = "<read_file>\npath=\"a.txt\"\n</read_file>\n</read_file>";
+    let xml_fn = "<tool_call>\n<function=read_file>\n<parameter=path>\nb.txt\n</parameter>\n</function>\n</tool_call>";
+    let done = "<calls>\nfinish(summary=\"Read both files.\");\n</calls>";
+
+    let server = MockOpenAiServer::start(
+        262_144,
+        TokenizeMode::Unsupported,
+        vec![
+            ScriptedReply::text(xml_kv),
+            ScriptedReply::text(xml_fn),
+            ScriptedReply::text(done),
+        ],
+    )?;
+
+    let run = run_binary(&server, &ws, 6, "Read a.txt and b.txt")?;
+    let requests = server.chat_requests();
+
+    assert!(run.success, "stderr: {}", run.stderr);
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1].to_string().contains("ALPHA_CONTENT"));
+    assert!(requests[2].to_string().contains("BETA_CONTENT"));
+    assert!(run.stdout.contains("Read both files."), "{}", run.stdout);
+
+    fs::remove_dir_all(ws)?;
+    Ok(())
+}
+
+#[test]
+fn malformed_xml_tool_tag_triggers_broken_call_retry() -> Result<()> {
+    let ws = temp_workspace("malformed-xml-tool")?;
+    let broken = "<web_search>\nnot valid kv syntax\n</web_search>";
+    let good = "<calls>\nfinish(summary=\"Recovered cleanly\");\n</calls>";
+
+    let server = MockOpenAiServer::start(
+        262_144,
+        TokenizeMode::Unsupported,
+        vec![ScriptedReply::text(broken), ScriptedReply::text(good)],
+    )?;
+
+    let run = run_binary(&server, &ws, 4, "Search docs")?;
+    let requests = server.chat_requests();
+
+    assert!(run.success, "stderr: {}", run.stderr);
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].to_string().contains("could not be read"));
+    assert!(run.stdout.contains("Recovered cleanly"), "{}", run.stdout);
+    assert!(!run.stdout.contains("✅ <web_search>"), "{}", run.stdout);
+
+    fs::remove_dir_all(ws)?;
+    Ok(())
+}
+
+#[test]
+fn semi_repetitive_line_template_loop_is_stopped_mid_stream() -> Result<()> {
+    let ws = temp_workspace("template-loop")?;
+    let targets = [
+        "dev-dependencies",
+        "all-targets",
+        "binaries",
+        "benchmarks",
+        "examples",
+        "doc-tests",
+        "doc-test-tests",
+        "doctests",
+        "ironwooda",
+        "tests",
+        "libraries",
+        "std",
+        "doc-rustdoc-dev",
+        "doc-rustdoc-bench",
+    ];
+    let mut looping = String::from("Checking targets:\n");
+    for target in targets {
+        looping.push_str(&format!(
+            "Finished release profile [unoptimized + debug] target(s) for {target}\n"
+        ));
+    }
+    let clean = "<calls>\nfinish(summary=\"Stopped template loop cleanly.\");\n</calls>";
+
+    let server = MockOpenAiServer::start(
+        262_144,
+        TokenizeMode::Unsupported,
+        vec![ScriptedReply::text(looping), ScriptedReply::text(clean)],
+    )?;
+
+    let run = run_binary(&server, &ws, 4, "Analyze targets")?;
+    let requests = server.chat_requests();
+
+    assert!(run.success, "stderr: {}", run.stderr);
     assert_eq!(requests.len(), 2);
     assert!(
-        requests[1].to_string().contains("<calls>"),
-        "must prompt model to retry using <calls> grammar"
+        requests[1]
+            .to_string()
+            .contains("kept repeating the same text")
     );
-    assert!(run.stdout.contains("Clean final answer"), "{}", run.stdout);
+    assert!(run.stdout.contains("Stopped template loop cleanly."));
 
     fs::remove_dir_all(ws)?;
     Ok(())

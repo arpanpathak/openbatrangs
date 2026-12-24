@@ -38,10 +38,24 @@ use crate::tools::sandbox::{Sandbox, available_sandbox};
 use anyhow::{Result, bail, ensure};
 use std::path::{Path, PathBuf};
 
+/// Marker error returned when the user refuses a tool confirmation prompt.
+#[derive(Debug)]
+struct UserAborted;
+
+impl std::fmt::Display for UserAborted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("aborted by user")
+    }
+}
+
+impl std::error::Error for UserAborted {}
+
 /// The outcome of one tool call, as the loops report and record it.
 pub(super) struct ToolReport {
     /// Whether the tool did its job; a command must also exit with code 0.
     pub(super) success: bool,
+    /// Whether the user explicitly refused the confirmation prompt.
+    pub(super) was_aborted: bool,
     /// A few words on the result, such as `4 passed` or `exit 101`.
     pub(super) summary: String,
     /// The full result text handed back to the model.
@@ -74,6 +88,7 @@ fn successful_call_report(tool: &Tool, output: String) -> ToolReport {
 
     ToolReport {
         success: !is_failed_command,
+        was_aborted: false,
         summary: result_summary(tool, &output),
         output,
     }
@@ -86,6 +101,7 @@ fn failed_call_report(error: &anyhow::Error) -> ToolReport {
 
     ToolReport {
         success: false,
+        was_aborted: error.downcast_ref::<UserAborted>().is_some(),
         summary,
         output,
     }
@@ -368,7 +384,9 @@ async fn confirm_or_abort<C: Confirmer>(
 /// Bail unless the user approves `prompt`.
 async fn ask_user<C: Confirmer>(confirmer: &mut C, prompt: &str) -> Result<()> {
     let is_approved = confirmer.confirm(prompt).await?;
-    ensure!(is_approved, "aborted by user");
+    if !is_approved {
+        return Err(anyhow::Error::new(UserAborted));
+    }
 
     Ok(())
 }

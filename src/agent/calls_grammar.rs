@@ -32,18 +32,216 @@ pub(super) fn has_calls_marker(text: &str) -> bool {
     text.contains(CALLS_OPEN) || text.contains(CALLS_CLOSE)
 }
 
-/// Whether `text` holds valid LL(1) tool calls outside `<calls>...</calls>`:
-/// wrapped in another XML-style tag (such as `<read_file_cont>`), written in
-/// XML-attribute style (such as `<finish summary="...">`), or written alone
-/// without surrounding text.
+/// Whether `text` holds a malformed or unparsed tool-call construct outside
+/// `<calls>...</calls>` so the agent loop never mistakes raw tool syntax for a
+/// final answer.
 ///
-/// Ordinary text that merely mentions a tool signature inline returns `false`.
-pub(super) fn has_tool_call_outside_calls_block(text: &str) -> bool {
+/// Ordinary text and fenced code examples return `false`.
+pub(super) fn has_malformed_tool_call(text: &str) -> bool {
     let trimmed = text.trim();
     let stripped = super::tool::strip_code_fence(trimmed).trim();
 
-    parses_only_calls(stripped)
-        || xml_tags(trimmed).any(|(tag, rest)| is_xml_tool_invocation(tag, rest))
+    if parses_only_calls(stripped) {
+        return true;
+    }
+
+    outside_code_fences(trimmed).any(|segment| {
+        segment.contains("<tool_call>")
+            || segment.contains("</tool_call>")
+            || segment.contains("<function=")
+            || xml_tags(segment).any(|(tag, rest)| is_xml_tool_tag(tag, rest))
+    })
+}
+
+/// Recover unambiguous tool calls written outside `<calls>...</calls>` across
+/// the closed 11-tool [`ToolName`] alphabet:
+///
+/// - Standalone or single-fenced LL(1) calls (`read_file(path="a.rs");`)
+/// - XML function/parameter calls (`<function=web_search><parameter=query>...</parameter></function>`)
+/// - Tool-named XML blocks with `key=value` bodies (`<web_search>\nquery="..."\n</web_search>`)
+/// - Tool-named XML attribute tags (`<finish summary="..."/>`)
+/// - XML wrappers around valid LL(1) calls (`<read_file_cont>read_file(...);</read_file_cont>`)
+///
+/// Code fences inside regular replies are skipped so documentation examples
+/// never execute as tool calls.
+pub(super) fn parse_recovered_calls(text: &str) -> Vec<ParsedCall> {
+    let trimmed = text.trim();
+    let stripped = super::tool::strip_code_fence(trimmed).trim();
+
+    if let Some(calls) = Parser::new(stripped).parse_calls_until_end() {
+        return calls;
+    }
+
+    let mut recovered = Vec::new();
+    for segment in outside_code_fences(trimmed) {
+        collect_xml_calls(segment, &mut recovered);
+    }
+
+    recovered
+}
+
+/// Byte offset where the first `<calls>` block or recovered XML tool tag begins
+/// in `text`, used to separate leading text from tool markup.
+pub(super) fn first_call_offset(text: &str) -> Option<usize> {
+    if let Some(open) = text.find(CALLS_OPEN) {
+        return Some(open);
+    }
+
+    let base = text.as_ptr() as usize;
+    outside_code_fences(text).find_map(|segment| {
+        let rel = first_xml_call_offset(segment)?;
+        Some((segment.as_ptr() as usize - base) + rel)
+    })
+}
+
+/// Byte offset of the first XML tool invocation tag within a non-fenced
+/// `segment`.
+fn first_xml_call_offset(segment: &str) -> Option<usize> {
+    let base = segment.as_ptr() as usize;
+    xml_tags(segment).find_map(|(raw_tag, rest)| {
+        let tag = raw_tag.trim();
+        let is_call =
+            tag == "tool_call" || tag.starts_with("function=") || is_xml_tool_tag(tag, rest);
+        is_call.then(|| (raw_tag.as_ptr() as usize - base) - 1)
+    })
+}
+
+/// Collect every valid XML-formatted tool call from a non-fenced `segment`.
+fn collect_xml_calls(mut rest: &str, out: &mut Vec<ParsedCall>) {
+    while let Some((raw_tag, after_gt)) = next_xml_tag(rest) {
+        match parse_xml_tag(raw_tag.trim(), after_gt) {
+            Some((calls, next)) => {
+                out.extend(calls);
+                rest = next;
+            }
+            None => rest = after_gt,
+        }
+    }
+}
+
+/// Parse one XML tool tag into one or more typed calls plus the remaining tail.
+fn parse_xml_tag<'a>(tag: &str, after_gt: &'a str) -> Option<(Vec<ParsedCall>, &'a str)> {
+    parse_xml_function_tag(tag, after_gt)
+        .or_else(|| parse_xml_attr_call(tag, after_gt))
+        .or_else(|| parse_xml_named_kv_call(tag, after_gt))
+        .map(|(call, next)| (vec![call], next))
+        .or_else(|| parse_xml_wrapped_ll1_calls(tag, after_gt))
+}
+
+/// Parse `<function=tool_name><parameter=k>v</parameter>...</function>`.
+fn parse_xml_function_tag<'a>(tag: &str, after_gt: &'a str) -> Option<(ParsedCall, &'a str)> {
+    let name = ToolName::parse(tag.strip_prefix("function=")?.trim())?;
+    let (body, next) = split_close_tag("function", after_gt)?;
+    let mut args = Map::new();
+    let mut scan = body;
+
+    while let Some((_, after_open)) = scan.split_once("<parameter=") {
+        let (param_name, after_param_gt) = after_open.split_once('>')?;
+        let (val_raw, after_close) = after_param_gt.split_once("</parameter>")?;
+        let val = trim_one_edge_newline(val_raw);
+        args.insert(param_name.trim().to_string(), parse_xml_param_value(val));
+        scan = after_close;
+    }
+
+    Some(((name, args), next))
+}
+
+/// Strip at most one leading and one trailing line break from an XML parameter
+/// body.
+fn trim_one_edge_newline(raw: &str) -> &str {
+    let no_head = raw
+        .strip_prefix("\r\n")
+        .or_else(|| raw.strip_prefix('\n'))
+        .unwrap_or(raw);
+    no_head
+        .strip_suffix("\r\n")
+        .or_else(|| no_head.strip_suffix('\n'))
+        .unwrap_or(no_head)
+}
+
+/// Convert an XML `<parameter=...>` text value to a typed JSON [`Value`]:
+/// JSON arrays, booleans, or integers when valid, otherwise a literal string.
+fn parse_xml_param_value(raw: &str) -> Value {
+    match raw.trim() {
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        s if s.starts_with('[') => serde_json::from_str::<Value>(s)
+            .ok()
+            .filter(Value::is_array)
+            .unwrap_or_else(|| Value::String(raw.to_string())),
+        s => s
+            .parse::<i64>()
+            .map(|n| Value::Number(Number::from(n)))
+            .unwrap_or_else(|_| Value::String(raw.to_string())),
+    }
+}
+
+/// Parse `<tool_name key=value .../>` or `<tool_name key=value ...></tool_name>`.
+fn parse_xml_attr_call<'a>(tag: &str, after_gt: &'a str) -> Option<(ParsedCall, &'a str)> {
+    let self_closing = tag.ends_with('/');
+    let clean = tag.strip_suffix('/').unwrap_or(tag).trim();
+    let (name_str, attrs) = clean.split_once(char::is_whitespace)?;
+    let name = ToolName::parse(name_str)?;
+    let args = Parser::new(attrs.trim()).parse_kv_pairs_until_end()?;
+    let next = if self_closing {
+        after_gt
+    } else {
+        let close = format!("</{name_str}>");
+        after_gt
+            .split_once(&close)
+            .map_or(after_gt, |(_, tail)| tail)
+    };
+
+    Some(((name, args), next))
+}
+
+/// Parse `<tool_name>\nkey=value\n</tool_name>` (for example
+/// `<web_search>\nquery="..."\n</web_search>`).
+fn parse_xml_named_kv_call<'a>(tag: &str, after_gt: &'a str) -> Option<(ParsedCall, &'a str)> {
+    let name = ToolName::parse(tag)?;
+    let (body, next) = split_close_tag(tag, after_gt)?;
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Some(((name, Map::new()), next));
+    }
+
+    let args = Parser::new(trimmed).parse_kv_pairs_until_end()?;
+    Some(((name, args), next))
+}
+
+/// Parse `<wrapper_tag>\ntool_name(...);\n</wrapper_tag>`.
+fn parse_xml_wrapped_ll1_calls<'a>(
+    tag: &str,
+    after_gt: &'a str,
+) -> Option<(Vec<ParsedCall>, &'a str)> {
+    if !is_xml_tag_name(tag) {
+        return None;
+    }
+
+    let (body, next) = split_close_tag(tag, after_gt)?;
+    let calls = Parser::new(body.trim()).parse_calls_until_end()?;
+
+    Some((calls, next))
+}
+
+/// Split `after_gt` at the matching `</tag>` close tag, consuming any duplicate
+/// consecutive `</tag>` lines.
+fn split_close_tag<'a>(tag: &str, after_gt: &'a str) -> Option<(&'a str, &'a str)> {
+    let close = format!("</{tag}>");
+    let (body, mut tail) = after_gt.split_once(&close)?;
+    while let Some(rest) = tail.trim_start().strip_prefix(&close) {
+        tail = rest;
+    }
+
+    Some((body, tail))
+}
+
+/// Yield non-fenced segments of `text`, skipping ```` ```...``` ```` blocks
+/// so code examples never trigger tool parsing or rejection.
+fn outside_code_fences(text: &str) -> impl Iterator<Item = &str> {
+    text.split("```")
+        .step_by(2)
+        .filter(|segment| !segment.is_empty())
 }
 
 /// Whether `input` parses completely from start to end as one or more valid
@@ -58,12 +256,16 @@ fn xml_tags(text: &str) -> impl Iterator<Item = (&str, &str)> {
     std::iter::successors(next_xml_tag(text), |(_, rest)| next_xml_tag(rest))
 }
 
-/// Whether an XML tag `<tag>` with trailing text `rest` is a tool call outside
-/// `<calls>`: either an XML-attribute tool tag such as `<finish summary="...">`
-/// or a tag wrapping LL(1) tool calls such as `<read_file_cont>...</read_file_cont>`.
-fn is_xml_tool_invocation(tag: &str, rest: &str) -> bool {
-    is_xml_attr_tool_tag(tag)
-        || (is_xml_tag_name(tag) && parses_only_calls(xml_tag_body(tag, rest)))
+/// Whether an XML tag `<tag>` with trailing text `rest` is a tool invocation
+/// outside `<calls>`: a tag naming a known [`ToolName`] (either bare
+/// `<web_search>...</web_search>` or attribute-style `<finish summary="...">`),
+/// or any XML tag wrapping LL(1) tool calls such as `<read_file_cont>...</read_file_cont>`.
+fn is_xml_tool_tag(tag: &str, rest: &str) -> bool {
+    let clean = tag.trim().strip_suffix('/').unwrap_or(tag.trim()).trim();
+
+    ToolName::parse(clean).is_some()
+        || is_xml_attr_tool_tag(clean)
+        || (is_xml_tag_name(clean) && parses_only_calls(xml_tag_body(clean, rest)))
 }
 
 /// Whether `tag` begins with a known [`ToolName`] followed by an attribute
@@ -151,6 +353,29 @@ impl<'a> Parser<'a> {
     /// remaining input.
     fn parse_calls_until_end(&mut self) -> Option<Vec<ParsedCall>> {
         self.parse_calls_while(|_| false)
+    }
+
+    /// Parse one or more `key=value` pairs (separated by commas, semicolons, or
+    /// whitespace/newlines) consuming the entire remaining input.
+    fn parse_kv_pairs_until_end(&mut self) -> Option<Map<String, Value>> {
+        let mut map = Map::new();
+        self.skip_ws();
+
+        while !self.rest.is_empty() {
+            let key = self.parse_ident()?.to_string();
+            self.skip_ws();
+            if !self.eat('=') {
+                return None;
+            }
+            self.skip_ws();
+            let val = self.parse_value()?;
+            map.insert(key, val);
+            self.skip_ws();
+            let _ = self.eat(',') || self.eat(';');
+            self.skip_ws();
+        }
+
+        (!map.is_empty()).then_some(map)
     }
 
     /// Parse one or more `name(key=value, ...);` calls until `stop` matches or
@@ -543,27 +768,67 @@ edit_file(path="parser.rs", old_string="</calls>", new_string="</calls>",);
     }
 
     #[test]
-    fn detects_tool_calls_outside_calls_block_without_false_positives() {
+    fn recovers_unambiguous_xml_and_standalone_tool_calls_without_false_positives() {
+        let xml_kv = "<web_search>\nquery=\"Orange Pi 6B specifications GPU Mali AMD\"\n</web_search>\n</web_search>";
+        let xml_fn = "<tool_call>\n<function=web_search>\n<parameter=query>\nOrange Pi 6B Panfrost\n</parameter>\n</function>\n</tool_call>";
         let wrapped = "<read_file_cont>\nread_file(path=\"gpu-accelerated-kubernetes/src/01-informers.md\", offset=340, limit=100);\n</read_file_cont>";
-        let xml_finish = "Prose.\n\n<finish summary=\"\"\"done\"\"\"></finish>";
+        let xml_finish = "Summary.\n\n<finish summary=\"\"\"done\"\"\"></finish>";
+        let xml_self_close = "<web_search query=\"rk3588 panthor\"/>";
         let standalone = "read_file(path=\"src/main.rs\", offset=1, limit=50);";
         let fenced = "```\nlist_files(path=\".\");\n```";
+
+        let c1 = parse_recovered_calls(xml_kv);
+        assert_eq!(c1.len(), 1);
+        assert_eq!(c1[0].0, ToolName::WebSearch);
+        assert_eq!(
+            c1[0].1["query"],
+            json!("Orange Pi 6B specifications GPU Mali AMD")
+        );
+
+        let c2 = parse_recovered_calls(xml_fn);
+        assert_eq!(c2.len(), 1);
+        assert_eq!(c2[0].0, ToolName::WebSearch);
+        assert_eq!(c2[0].1["query"], json!("Orange Pi 6B Panfrost"));
+
+        let c3 = parse_recovered_calls(wrapped);
+        assert_eq!(c3.len(), 1);
+        assert_eq!(c3[0].0, ToolName::ReadFile);
+        assert_eq!(c3[0].1["offset"], json!(340));
+
+        let c4 = parse_recovered_calls(xml_finish);
+        assert_eq!(c4.len(), 1);
+        assert_eq!(c4[0].0, ToolName::Finish);
+        assert_eq!(c4[0].1["summary"], json!("done"));
+        assert_eq!(first_call_offset(xml_finish), Some(10));
+
+        let c5 = parse_recovered_calls(xml_self_close);
+        assert_eq!(c5.len(), 1);
+        assert_eq!(c5[0].0, ToolName::WebSearch);
+        assert_eq!(c5[0].1["query"], json!("rk3588 panthor"));
+
+        assert_eq!(parse_recovered_calls(standalone).len(), 1);
+        assert_eq!(parse_recovered_calls(fenced).len(), 1);
+
+        // Code examples inside replies must not trigger recovery or rejection.
+        let doc_example =
+            "Example XML:\n```xml\n<web_search>\nquery=\"docs\"\n</web_search>\n```\nDone.";
+        assert!(parse_recovered_calls(doc_example).is_empty());
+        assert!(!has_malformed_tool_call(doc_example));
+
+        // Malformed tool tags outside code fences are still flagged so they never become Answer.
         let unclosed = "<call>\nread_file(path=\"src/main.rs\");";
+        let broken_xml = "<web_search>\nnot valid kv\n</web_search>";
+        assert!(parse_recovered_calls(unclosed).is_empty());
+        assert!(has_malformed_tool_call(unclosed));
+        assert!(parse_recovered_calls(broken_xml).is_empty());
+        assert!(has_malformed_tool_call(broken_xml));
 
-        assert!(has_tool_call_outside_calls_block(wrapped));
-        assert!(has_tool_call_outside_calls_block(xml_finish));
-        assert!(has_tool_call_outside_calls_block(standalone));
-        assert!(has_tool_call_outside_calls_block(fenced));
-        assert!(has_tool_call_outside_calls_block(unclosed));
-
-        assert!(!has_tool_call_outside_calls_block(
+        assert!(!has_malformed_tool_call(
             "Use:\nread_file(path=\"a.rs\")\nto inspect files."
         ));
-        assert!(!has_tool_call_outside_calls_block(
-            "Call read_file(path) in docs."
-        ));
-        assert!(!has_tool_call_outside_calls_block("<div>Hello world</div>"));
-        assert!(!has_tool_call_outside_calls_block("Plain answer text."));
+        assert!(!has_malformed_tool_call("Call read_file(path) in docs."));
+        assert!(!has_malformed_tool_call("<div>Hello world</div>"));
+        assert!(!has_malformed_tool_call("Plain answer text."));
     }
 
     #[test]
