@@ -22,7 +22,7 @@ pub(super) fn result_summary(tool: &Tool, output: &str) -> String {
             new_string,
             ..
         } => line_change_summary(new_string, old_string),
-        Tool::GrepFiles { .. } => counted(output.lines().count(), "match", "matches"),
+        Tool::GrepFiles { .. } => grep_summary(output),
         Tool::ReadFile { .. } => read_summary(output),
         Tool::ListFiles { .. }
         | Tool::WebSearch { .. }
@@ -30,6 +30,19 @@ pub(super) fn result_summary(tool: &Tool, output: &str) -> String {
         | Tool::Finish { .. }
         | Tool::AskUser { .. } => counted(output.lines().count(), "line", "lines"),
     }
+}
+
+/// Count matching lines in `grep_files` output, ignoring empty and status lines.
+fn grep_summary(output: &str) -> String {
+    let count = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty() && *line != "(no matches)" && !line.starts_with("... (truncated at ")
+        })
+        .count();
+
+    counted(count, "match", "matches")
 }
 
 /// `1 line` from the `lines 1-1 of N` header of a `read_file` result, so the
@@ -156,8 +169,12 @@ mod tests {
             max_chars: 10,
         };
 
+        assert_eq!(result_summary(&grep, "(no matches)\n"), "0 matches");
         assert_eq!(result_summary(&grep, "a.rs:1: fn a"), "1 match");
-        assert_eq!(result_summary(&grep, "a\nb"), "2 matches");
+        assert_eq!(
+            result_summary(&grep, "a\nb\n... (truncated at 2 matches)\n"),
+            "2 matches"
+        );
         assert_eq!(result_summary(&read, "one"), "1 line");
         assert_eq!(result_summary(&read, ""), "0 lines");
         assert_eq!(

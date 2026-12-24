@@ -30,7 +30,6 @@ use super::file_log::FileLog;
 use super::gemma_call::{has_raw_call_marker, parse_gemma_calls};
 use super::quality::{FinishGate, command_succeeded};
 use super::repeats::RepeatGuard;
-use super::research::task_with_documentation;
 use super::runaway::ends_in_a_loop;
 use super::tool::{Tool, ToolCall, ToolName, path_arg, strip_code_fence};
 use super::{
@@ -1428,13 +1427,11 @@ pub(super) async fn run_native_agent<'a, R: Reporter, C: Confirmer>(
         transcript,
     } = continuation.unwrap_or_default();
     let think = config.think;
-    let resuming = resume.is_some();
     let context_cap = config.max_ctx.or(client.default_context_cap());
     let num_ctx = effective_context(config.model_context, context_cap);
 
-    let opening_task = opening_task(task, config, resuming, reporter).await;
     let opening = Opening {
-        task: &opening_task,
+        task,
         earlier: &earlier_turns_section(&earlier, num_ctx),
         think,
     };
@@ -1477,22 +1474,6 @@ pub(super) async fn run_native_agent<'a, R: Reporter, C: Confirmer>(
     }
 
     result
-}
-
-/// The task for the first user turn. A resumed run already carries its
-/// documentation in the conversation; repeating the lookup would fetch the
-/// same pages for nothing.
-async fn opening_task<R: Reporter>(
-    task: &str,
-    config: &AgentConfig,
-    resuming: bool,
-    reporter: &mut R,
-) -> String {
-    if resuming {
-        return task.to_string();
-    }
-
-    task_with_documentation(task, config, reporter).await
 }
 
 /// What the first user turn of a run is made of.

@@ -849,8 +849,8 @@ fn xml_attribute_finish_tag_triggers_broken_call_retry_and_recovers() -> Result<
 }
 
 #[test]
-fn bare_tool_name_tag_triggers_broken_call_retry_and_recovers() -> Result<()> {
-    let ws = temp_workspace("bare-tool-tag")?;
+fn tool_name_tag_outside_calls_triggers_retry_and_recovers() -> Result<()> {
+    let ws = temp_workspace("tool-tag-outside-calls")?;
     let bad = "<web_search>\nquery=\"Orange Pi 6B\"\n</web_search>\n</web_search>";
     let good = "<calls>\nfinish(summary=\"Recovered cleanly\");\n</calls>";
 

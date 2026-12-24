@@ -61,7 +61,7 @@ fn angle_tags(text: &str) -> impl Iterator<Item = (&str, &str)> {
 }
 
 /// Whether `<tag>` with trailing text `rest` is a tool invocation outside
-/// `<calls>`: a tag naming a known [`ToolName`] (bare `<web_search>`,
+/// `<calls>`: a tag naming a known [`ToolName`] (`<web_search>`,
 /// `<finish summary="...">`, or `<function=web_search>`), or any tag wrapping
 /// valid LL(1) calls (`<read_file_cont>read_file(...);</read_file_cont>`).
 fn is_unwrapped_tool_tag(tag: &str, rest: &str) -> bool {
