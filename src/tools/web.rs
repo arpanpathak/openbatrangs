@@ -80,7 +80,8 @@ fn rendered_results(results: &[Value]) -> String {
         .join("\n");
 
     if rendered.is_empty() {
-        return "No search results returned.".to_string();
+        return "No search results returned. Try a shorter, focused query (3-6 keywords)."
+            .to_string();
     }
 
     rendered
@@ -528,7 +529,10 @@ mod tests {
 
         let found = web_search(&base_url, None, "nothing").await?;
 
-        assert_eq!(found, "No search results returned.");
+        assert_eq!(
+            found,
+            "No search results returned. Try a shorter, focused query (3-6 keywords)."
+        );
         Ok(())
     }
 

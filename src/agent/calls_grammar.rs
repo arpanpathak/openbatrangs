@@ -32,18 +32,20 @@ pub(super) fn has_calls_marker(text: &str) -> bool {
     text.contains(CALLS_OPEN) || text.contains(CALLS_CLOSE)
 }
 
-/// Whether `text` holds valid LL(1) tool calls outside `<calls>...</calls>`:
-/// wrapped in another XML-style tag (such as `<read_file_cont>`), written in
-/// XML-attribute style (such as `<finish summary="...">`), or written alone
-/// without surrounding text.
+/// Whether `text` holds a tool call outside `<calls>...</calls>`: wrapped in a
+/// tag (such as `<read_file_cont>`, `<web_search>`, or `<finish summary="...">`)
+/// or written alone without surrounding text.
 ///
-/// Ordinary text that merely mentions a tool signature inline returns `false`.
+/// Ordinary text and fenced code examples return `false`.
 pub(super) fn has_tool_call_outside_calls_block(text: &str) -> bool {
     let trimmed = text.trim();
     let stripped = super::tool::strip_code_fence(trimmed).trim();
 
     parses_only_calls(stripped)
-        || xml_tags(trimmed).any(|(tag, rest)| is_xml_tool_invocation(tag, rest))
+        || trimmed
+            .split("```")
+            .step_by(2)
+            .any(|part| angle_tags(part).any(|(tag, rest)| is_unwrapped_tool_tag(tag, rest)))
 }
 
 /// Whether `input` parses completely from start to end as one or more valid
@@ -54,37 +56,36 @@ fn parses_only_calls(input: &str) -> bool {
 
 /// Lazy iterator over `(tag_content, remaining_text)` for every `<...>` in
 /// `text`.
-fn xml_tags(text: &str) -> impl Iterator<Item = (&str, &str)> {
-    std::iter::successors(next_xml_tag(text), |(_, rest)| next_xml_tag(rest))
+fn angle_tags(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    std::iter::successors(next_angle_tag(text), |(_, rest)| next_angle_tag(rest))
 }
 
-/// Whether an XML tag `<tag>` with trailing text `rest` is a tool call outside
-/// `<calls>`: either an XML-attribute tool tag such as `<finish summary="...">`
-/// or a tag wrapping LL(1) tool calls such as `<read_file_cont>...</read_file_cont>`.
-fn is_xml_tool_invocation(tag: &str, rest: &str) -> bool {
-    is_xml_attr_tool_tag(tag)
-        || (is_xml_tag_name(tag) && parses_only_calls(xml_tag_body(tag, rest)))
-}
+/// Whether `<tag>` with trailing text `rest` is a tool invocation outside
+/// `<calls>`: a tag naming a known [`ToolName`] (`<web_search>`,
+/// `<finish summary="...">`, or `<function=web_search>`), or any tag wrapping
+/// valid LL(1) calls (`<read_file_cont>read_file(...);</read_file_cont>`).
+fn is_unwrapped_tool_tag(tag: &str, rest: &str) -> bool {
+    let clean = tag.trim().trim_end_matches('/').trim();
+    let head = clean
+        .strip_prefix("function=")
+        .unwrap_or(clean)
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
 
-/// Whether `tag` begins with a known [`ToolName`] followed by an attribute
-/// assignment (`name key=...`), such as `finish summary="""..."""`.
-fn is_xml_attr_tool_tag(tag: &str) -> bool {
-    let Some((name, attrs)) = tag.trim().split_once(char::is_whitespace) else {
-        return false;
-    };
-
-    ToolName::parse(name).is_some() && attrs.contains('=')
+    ToolName::parse(head).is_some()
+        || (is_tag_name(clean) && parses_only_calls(tag_body(clean, rest)))
 }
 
 /// Find the next `<tag>` in `text`, returning `(tag, remaining_text)`.
-fn next_xml_tag(text: &str) -> Option<(&str, &str)> {
+fn next_angle_tag(text: &str) -> Option<(&str, &str)> {
     let (_, after_lt) = text.split_once('<')?;
     after_lt.split_once('>')
 }
 
 /// Body after `<tag>`, trimmed up to `</tag>` when present or to the end of
 /// `after_tag` otherwise.
-fn xml_tag_body<'a>(tag: &str, after_tag: &'a str) -> &'a str {
+fn tag_body<'a>(tag: &str, after_tag: &'a str) -> &'a str {
     let close_tag = format!("</{tag}>");
     let body = after_tag
         .split_once(&close_tag)
@@ -93,8 +94,8 @@ fn xml_tag_body<'a>(tag: &str, after_tag: &'a str) -> &'a str {
     body.trim()
 }
 
-/// Whether `tag` is an XML-style identifier `[A-Za-z_][A-Za-z0-9_-]*`.
-fn is_xml_tag_name(tag: &str) -> bool {
+/// Whether `tag` is a tag identifier `[A-Za-z_][A-Za-z0-9_-]*`.
+fn is_tag_name(tag: &str) -> bool {
     let mut chars = tag.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -545,16 +546,24 @@ edit_file(path="parser.rs", old_string="</calls>", new_string="</calls>",);
     #[test]
     fn detects_tool_calls_outside_calls_block_without_false_positives() {
         let wrapped = "<read_file_cont>\nread_file(path=\"gpu-accelerated-kubernetes/src/01-informers.md\", offset=340, limit=100);\n</read_file_cont>";
-        let xml_finish = "Prose.\n\n<finish summary=\"\"\"done\"\"\"></finish>";
+        let tag_finish = "Summary.\n\n<finish summary=\"\"\"done\"\"\"></finish>";
+        let tag_search = "<web_search>\nquery=\"Orange Pi 6B\"\n</web_search>\n</web_search>";
+        let fn_search = "<function=web_search>\n<parameter=query>docs</parameter>\n</function>";
         let standalone = "read_file(path=\"src/main.rs\", offset=1, limit=50);";
         let fenced = "```\nlist_files(path=\".\");\n```";
         let unclosed = "<call>\nread_file(path=\"src/main.rs\");";
 
         assert!(has_tool_call_outside_calls_block(wrapped));
-        assert!(has_tool_call_outside_calls_block(xml_finish));
+        assert!(has_tool_call_outside_calls_block(tag_finish));
+        assert!(has_tool_call_outside_calls_block(tag_search));
+        assert!(has_tool_call_outside_calls_block(fn_search));
         assert!(has_tool_call_outside_calls_block(standalone));
         assert!(has_tool_call_outside_calls_block(fenced));
         assert!(has_tool_call_outside_calls_block(unclosed));
+
+        assert!(!has_tool_call_outside_calls_block(
+            "Example:\n```\n<web_search>\nquery=\"docs\"\n</web_search>\n```\nDone."
+        ));
 
         assert!(!has_tool_call_outside_calls_block(
             "Use:\nread_file(path=\"a.rs\")\nto inspect files."

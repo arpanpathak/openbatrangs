@@ -30,7 +30,6 @@ use super::file_log::FileLog;
 use super::gemma_call::{has_raw_call_marker, parse_gemma_calls};
 use super::quality::{FinishGate, command_succeeded};
 use super::repeats::RepeatGuard;
-use super::research::task_with_documentation;
 use super::runaway::ends_in_a_loop;
 use super::tool::{Tool, ToolCall, ToolName, path_arg, strip_code_fence};
 use super::{
@@ -110,6 +109,8 @@ struct CallOutcome {
     question: Option<Question>,
     /// Whether any tool call in this turn failed or was rejected.
     had_failure: bool,
+    /// Whether the user aborted a confirmation prompt in this turn.
+    was_aborted: bool,
 }
 
 impl CallOutcome {
@@ -1096,7 +1097,19 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
         });
 
         for call in &calls {
+            if outcome.was_aborted {
+                self.record(Message::Tool {
+                    id: call.id.clone(),
+                    content: "Tool skipped: earlier tool call in this turn was aborted by user."
+                        .to_string(),
+                });
+                continue;
+            }
             self.execute_one(call, &mut outcome).await;
+        }
+
+        if outcome.was_aborted {
+            return Ok(self.done());
         }
 
         if outcome.had_failure && outcome.summary.is_some() {
@@ -1227,6 +1240,7 @@ impl<R: Reporter, C: Confirmer> Run<'_, R, C> {
             self.repeat_guard.record_progress();
         }
         outcome.had_failure |= !report.success;
+        outcome.was_aborted |= report.was_aborted;
         self.finish_gate
             .record_tool_result(&tool, &report.output, files_changed);
 
@@ -1413,13 +1427,11 @@ pub(super) async fn run_native_agent<'a, R: Reporter, C: Confirmer>(
         transcript,
     } = continuation.unwrap_or_default();
     let think = config.think;
-    let resuming = resume.is_some();
     let context_cap = config.max_ctx.or(client.default_context_cap());
     let num_ctx = effective_context(config.model_context, context_cap);
 
-    let opening_task = opening_task(task, config, resuming, reporter).await;
     let opening = Opening {
-        task: &opening_task,
+        task,
         earlier: &earlier_turns_section(&earlier, num_ctx),
         think,
     };
@@ -1462,22 +1474,6 @@ pub(super) async fn run_native_agent<'a, R: Reporter, C: Confirmer>(
     }
 
     result
-}
-
-/// The task for the first user turn. A resumed run already carries its
-/// documentation in the conversation; repeating the lookup would fetch the
-/// same pages for nothing.
-async fn opening_task<R: Reporter>(
-    task: &str,
-    config: &AgentConfig,
-    resuming: bool,
-    reporter: &mut R,
-) -> String {
-    if resuming {
-        return task.to_string();
-    }
-
-    task_with_documentation(task, config, reporter).await
 }
 
 /// What the first user turn of a run is made of.
@@ -4552,5 +4548,50 @@ mod tests {
             messages.last(),
             Some(Message::User(text)) if text == opening.task
         ));
+    }
+
+    #[tokio::test]
+    async fn aborting_tool_confirmation_stops_remaining_calls_and_ends_run() -> Result<()> {
+        let root = crate::test_support::unique_temp_dir("openbatrangs-abort-stop");
+        let mut config = test_config(&root, 4);
+        config.should_confirm = true;
+
+        let reply = concat!(
+            "<calls>\n",
+            "run_command(command=\"echo first\");\n",
+            "write_file(path=\"never.txt\", content=\"nope\");\n",
+            "</calls>"
+        );
+        let (url, server) =
+            serve_and_record(vec![Reply::openai_stream(&[text_delta(reply)])]).await?;
+        let client = OllamaClient::openai(&url, None, true)?;
+        let mut reporter = RecordingReporter::default();
+        let mut confirmer = FixedConfirmer::new(false);
+        let mut sink = RecordingSink::default();
+        let continuation = RunContinuation {
+            sink: Some(&mut sink),
+            ..RunContinuation::default()
+        };
+
+        run_native_agent(
+            &config,
+            &client,
+            "m",
+            "analyze only",
+            Some(continuation),
+            &mut reporter,
+            &mut confirmer,
+        )
+        .await?;
+
+        let requests = server.await??;
+        assert_eq!(requests.len(), 1);
+        assert_eq!(confirmer.prompts.len(), 1);
+        assert!(!root.join("never.txt").exists());
+        let saved = sink.snapshots.last().cloned().unwrap_or_default();
+        assert_eq!(saved.iter().filter(|m| m["role"] == "tool").count(), 2);
+
+        std::fs::remove_dir_all(root)?;
+        Ok(())
     }
 }

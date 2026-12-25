@@ -21,17 +21,78 @@ const LONG_MAX_PIECE_BYTES: usize = 512;
 /// (`33..=512` bytes) as a loop.
 const LONG_MIN_REPEATS: usize = 4;
 
+/// Minimum consecutive completed lines sharing a long common prefix to
+/// classify a semi-repetitive template loop.
+const TEMPLATE_LOOP_LINES: usize = 12;
+
+/// Minimum common line-prefix length in bytes when the prefix also covers at
+/// least [`TEMPLATE_MIN_PREFIX_PERCENT`] of the shortest line in the window.
+const TEMPLATE_MIN_PREFIX_BYTES: usize = 32;
+
+/// Common line-prefix length in bytes that triggers unconditionally across
+/// [`TEMPLATE_LOOP_LINES`] consecutive lines.
+const TEMPLATE_STRONG_PREFIX_BYTES: usize = 48;
+
+/// Minimum share of the shortest line in the window covered by the common
+/// prefix for [`TEMPLATE_MIN_PREFIX_BYTES`] to trigger.
+const TEMPLATE_MIN_PREFIX_PERCENT: usize = 55;
+
 /// Whether `text` ends in a short periodic loop (`1..=32` bytes over the last
-/// [`LOOP_BYTES`] bytes) or a repeated longer unit (`33..=512` bytes repeated
-/// at least [`LONG_MIN_REPEATS`] consecutive times spanning at least
-/// [`LOOP_BYTES`] bytes).
+/// [`LOOP_BYTES`] bytes), a repeated longer unit (`33..=512` bytes repeated at
+/// least [`LONG_MIN_REPEATS`] consecutive times spanning at least
+/// [`LOOP_BYTES`] bytes), or a template loop of [`TEMPLATE_LOOP_LINES`]
+/// consecutive lines sharing a long fixed prefix.
 pub(super) fn ends_in_a_loop(text: &str) -> bool {
     let bytes = text.as_bytes();
     if bytes.len() < LOOP_BYTES {
         return false;
     }
 
-    has_short_loop(bytes) || has_long_loop(bytes)
+    has_short_loop(bytes) || has_long_loop(bytes) || has_repeated_line_prefix(text)
+}
+
+/// Whether the final [`TEMPLATE_LOOP_LINES`] completed non-empty lines all
+/// begin with the same long fixed prefix.
+fn has_repeated_line_prefix(text: &str) -> bool {
+    let Some((completed, _)) = text.rsplit_once('\n') else {
+        return false;
+    };
+    let window: Vec<&[u8]> = completed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .take(TEMPLATE_LOOP_LINES)
+        .map(str::as_bytes)
+        .collect();
+    if window.len() < TEMPLATE_LOOP_LINES {
+        return false;
+    }
+
+    let prefix_len = common_prefix_len(&window);
+    let min_len = window
+        .iter()
+        .map(|line| line.len())
+        .min()
+        .unwrap_or(1)
+        .max(1);
+
+    prefix_len >= TEMPLATE_STRONG_PREFIX_BYTES
+        || (prefix_len >= TEMPLATE_MIN_PREFIX_BYTES
+            && prefix_len * 100 >= min_len * TEMPLATE_MIN_PREFIX_PERCENT)
+}
+
+/// Byte length of the longest prefix shared by every slice in `lines`.
+fn common_prefix_len(lines: &[&[u8]]) -> usize {
+    let first = lines[0];
+    lines[1..].iter().fold(first.len(), |limit, line| {
+        first
+            .iter()
+            .zip(*line)
+            .take(limit)
+            .take_while(|(a, b)| a == b)
+            .count()
+    })
 }
 
 /// Whether the final [`LOOP_BYTES`] bytes repeat a unit of `1..=32` bytes.
@@ -92,6 +153,33 @@ mod tests {
     }
 
     #[test]
+    fn a_semi_repetitive_line_template_loop_is_detected() {
+        let targets = [
+            "dev-dependencies",
+            "all-targets",
+            "binaries",
+            "benchmarks",
+            "examples",
+            "doc-tests",
+            "doc-test-tests",
+            "doctests",
+            "ironwooda",
+            "tests",
+            "libraries",
+            "std",
+            "doc-rustdoc-dev",
+        ];
+        let mut loop_text = String::from("Verification:\n");
+        for target in targets {
+            loop_text.push_str(&format!(
+                "Finished release profile [unoptimized + debug] target(s) for {target}\n"
+            ));
+        }
+
+        assert!(ends_in_a_loop(&loop_text));
+    }
+
+    #[test]
     fn ordinary_or_short_text_is_not_a_loop() {
         let prose = "The parser reads one line at a time and keeps the open block. "
             .chars()
@@ -100,10 +188,14 @@ mod tests {
             .collect::<String>()
             + " Then it writes the HTML for the block it closed.";
         let over_limit = "x".repeat(512) + "y";
+        let imports = (0..20)
+            .map(|i| format!("use crate::module_{i}::SomeLongTypeName{i};\n"))
+            .collect::<String>();
 
         assert!(!ends_in_a_loop(&"^".repeat(399)));
         assert!(!ends_in_a_loop(&format!("{}!", "^".repeat(500))));
         assert!(!ends_in_a_loop(&prose));
         assert!(!ends_in_a_loop(&over_limit.repeat(4)));
+        assert!(!ends_in_a_loop(&imports));
     }
 }

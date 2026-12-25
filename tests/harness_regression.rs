@@ -847,3 +847,77 @@ fn xml_attribute_finish_tag_triggers_broken_call_retry_and_recovers() -> Result<
     fs::remove_dir_all(ws)?;
     Ok(())
 }
+
+#[test]
+fn tool_name_tag_outside_calls_triggers_retry_and_recovers() -> Result<()> {
+    let ws = temp_workspace("tool-tag-outside-calls")?;
+    let bad = "<web_search>\nquery=\"Orange Pi 6B\"\n</web_search>\n</web_search>";
+    let good = "<calls>\nfinish(summary=\"Recovered cleanly\");\n</calls>";
+
+    let server = MockOpenAiServer::start(
+        262_144,
+        TokenizeMode::Unsupported,
+        vec![ScriptedReply::text(bad), ScriptedReply::text(good)],
+    )?;
+
+    let run = run_binary(&server, &ws, 4, "Search docs")?;
+    let requests = server.chat_requests();
+
+    assert!(run.success, "stderr: {}", run.stderr);
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].to_string().contains("<calls>"));
+    assert!(run.stdout.contains("Recovered cleanly"), "{}", run.stdout);
+    assert!(!run.stdout.contains("✅ <web_search>"), "{}", run.stdout);
+
+    fs::remove_dir_all(ws)?;
+    Ok(())
+}
+
+#[test]
+fn semi_repetitive_line_template_loop_is_stopped_mid_stream() -> Result<()> {
+    let ws = temp_workspace("template-loop")?;
+    let targets = [
+        "dev-dependencies",
+        "all-targets",
+        "binaries",
+        "benchmarks",
+        "examples",
+        "doc-tests",
+        "doc-test-tests",
+        "doctests",
+        "ironwooda",
+        "tests",
+        "libraries",
+        "std",
+        "doc-rustdoc-dev",
+        "doc-rustdoc-bench",
+    ];
+    let mut looping = String::from("Checking targets:\n");
+    for target in targets {
+        looping.push_str(&format!(
+            "Finished release profile [unoptimized + debug] target(s) for {target}\n"
+        ));
+    }
+    let clean = "<calls>\nfinish(summary=\"Stopped template loop cleanly.\");\n</calls>";
+
+    let server = MockOpenAiServer::start(
+        262_144,
+        TokenizeMode::Unsupported,
+        vec![ScriptedReply::text(looping), ScriptedReply::text(clean)],
+    )?;
+
+    let run = run_binary(&server, &ws, 4, "Analyze targets")?;
+    let requests = server.chat_requests();
+
+    assert!(run.success, "stderr: {}", run.stderr);
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1]
+            .to_string()
+            .contains("kept repeating the same text")
+    );
+    assert!(run.stdout.contains("Stopped template loop cleanly."));
+
+    fs::remove_dir_all(ws)?;
+    Ok(())
+}
