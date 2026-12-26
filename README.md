@@ -32,9 +32,15 @@ only for the hardware or the VM time.
 - **Engines:** TensorRT Edge-LLM, TensorRT-LLM, vLLM, SGLang, llama.cpp, Ollama,
   and any server with OpenAI's chat completions API.
 - **Hardware:** Linux on x86_64 and ARM64, and macOS on Apple silicon and Intel.
-- **Agent loop:** one tool call per step, with no step limit unless you set one. Tools for listing,
+- **Agent loop:** one or more tool calls per step, with no step limit unless you set one. Tools for listing,
   reading, searching, writing and editing files, running shell commands, and
   searching the web.
+- **LL(1) tool-call grammar & enum state machine:** deterministic `<calls>...</calls>`
+  tool blocks parsed in `O(n)` time with single-token lookahead and verbatim
+  `"""..."""` strings, paired with an incremental `CallsQuoteState` enum state
+  machine (`Plain`, `Quoted(char)`, `Triple`) that hides streamed call bodies,
+  reports live drafting progress, and never closes early on `</calls>` inside
+  string literals.
 - **Modes:** `agent` with every tool, `plan` with read-only tools, and `chat`
   with none.
 - **Safety:** a `y` or `n` prompt before each file write and shell command in
@@ -76,6 +82,34 @@ only for the hardware or the VM time.
 
 The logos belong to their owners. Their sources are listed in
 [`assets/engines/README.md`](assets/engines/README.md).
+
+## Tool-call grammar and streaming state machine
+
+openbatrangs supports a deterministic **LL(1) `<calls>` tool-call grammar**
+(`src/agent/calls_grammar.rs`) alongside native OpenAI tool calling:
+
+```text
+<calls>
+read_file(path="src/main.rs", offset=1, limit=50);
+write_file(path="hello.rs", content="""fn main() {
+    println!("hi");
+}""");
+</calls>
+```
+
+- **LL(1) single-token lookahead:** every production is decided with one token
+  of lookahead in `O(n)` time and zero backtracking over the closed 11-tool
+  `ToolName` terminal alphabet. Malformed blocks yield no calls, so nested
+  examples inside a broken block never execute.
+- **Verbatim triple-quoted strings (`"""..."""`):** source code containing
+  quotes, newlines, and backslashes is passed verbatim without JSON escaping.
+- **Incremental enum state machine:** while tokens stream in, `TurnPrinter`
+  (`src/agent/native.rs`) scans `<calls>` blocks with a 3-state enum machine—
+  `CallsQuoteState::{Plain, Quoted(char), Triple}`—across arbitrary chunk
+  boundaries. It hides raw call bodies from the transcript, reports live tool
+  drafting progress, resumes visible prose immediately after `</calls>`, and
+  guarantees that `</calls>` inside a single-, double-, or triple-quoted string
+  never closes the block early.
 
 ## Install
 
