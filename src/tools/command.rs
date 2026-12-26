@@ -23,18 +23,14 @@ use crate::constants::tools::{
 use anyhow::{Context, Result, anyhow};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Output, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Child;
 use tokio::task::JoinHandle;
-use tokio::time::error::Elapsed;
 
 /// A pipe being read to its end on its own task.
 type PipeReader = JoinHandle<std::io::Result<Vec<u8>>>;
-
-/// What waiting for the shell under a timeout gives back.
-type WaitOutcome = Result<std::io::Result<ExitStatus>, Elapsed>;
 
 /// A started shell, the id of its process group, and the tasks reading its
 /// stdout and stderr.
@@ -85,21 +81,27 @@ pub(crate) async fn run_command(
     // and grandchildren and closes the pipes they hold.
     stop_process_group(running.process_group).await;
 
-    let output = Output {
-        status: exit_status(waited, timeout_secs)?,
-        stdout: collect_output(running.stdout).await,
-        stderr: collect_output(running.stderr).await,
+    let stdout = collect_output(running.stdout).await;
+    let stderr = collect_output(running.stderr).await;
+    let Ok(status) = waited else {
+        let message = format!("command timed out after {timeout_secs}s");
+        if stdout.is_empty() && stderr.is_empty() {
+            return Err(anyhow!(message));
+        }
+        return Err(anyhow!(command_report(
+            &stdout,
+            &stderr,
+            &format!("\n{message}")
+        )));
     };
 
-    Ok(command_report(&output))
-}
-
-/// The shell's exit status, or an error when it timed out after
-/// `timeout_secs` or could not be waited for.
-fn exit_status(waited: WaitOutcome, timeout_secs: u64) -> Result<ExitStatus> {
-    waited
-        .map_err(|_elapsed| anyhow!("command timed out after {timeout_secs}s"))?
-        .context("failed to wait for shell")
+    let exit_code = status
+        .context("failed to wait for shell")?
+        .code()
+        .map(|code| code.to_string())
+        .unwrap_or_else(|| "signal".to_string());
+    let footer = format!("\n{EXIT_CODE_PREFIX}{exit_code}]\n");
+    Ok(command_report(&stdout, &stderr, &footer))
 }
 
 /// Spawn the sandboxed shell for `command` and start reading its pipes.
@@ -195,21 +197,15 @@ async fn stop_process_group(process_group: u32) {
 }
 
 /// The text handed back to the model: stdout, then stderr under a
-/// `[stderr]` heading when there is any, then the exit-status line.
-fn command_report(output: &Output) -> String {
-    let mut report = String::from_utf8_lossy(&output.stdout).to_string();
-    report.push_str(&stderr_section(&output.stderr));
+/// `[stderr]` heading when there is any, then the exit status or timeout.
+fn command_report(stdout: &[u8], stderr: &[u8], footer: &str) -> String {
+    let mut report = String::from_utf8_lossy(stdout).to_string();
+    report.push_str(&stderr_section(stderr));
 
-    let exit_code = output
-        .status
-        .code()
-        .map(|code| code.to_string())
-        .unwrap_or_else(|| "signal".to_string());
-    let footer = format!("\n{EXIT_CODE_PREFIX}{exit_code}]\n");
     let content_limit = MAX_TOOL_OUTPUT - footer.len();
     let chars = report.chars().count();
     if chars <= content_limit {
-        report.push_str(&footer);
+        report.push_str(footer);
         return report;
     }
 
@@ -498,6 +494,24 @@ mod tests {
         assert!(format!("{error:#}").contains("timed out"));
 
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn timeout_keeps_output_within_the_report_limit() -> Result<()> {
+        let root = temp_dir();
+        let command = "echo building; printf 'é%.0s' {1..50000}; echo linking >&2; sleep 5";
+        let error = run_command(&root, command, 1, available_sandbox())
+            .await
+            .err()
+            .context("the command should time out")?;
+        fs::remove_dir_all(root)?;
+
+        let report = error.to_string();
+        assert!(report.contains("building"));
+        assert!(report.contains("[stderr]\nlinking"));
+        assert!(report.contains("command timed out after 1s"));
+        assert!(report.chars().count() <= crate::constants::tools::MAX_TOOL_OUTPUT);
         Ok(())
     }
 
