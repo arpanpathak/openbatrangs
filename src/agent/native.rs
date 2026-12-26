@@ -650,7 +650,14 @@ impl TurnPrinter {
                         self.calls_scan += end + 3;
                         self.calls_quote = CallsQuoteState::Plain;
                     } else {
-                        self.calls_scan = self.calls_buf.len().saturating_sub(2);
+                        let keep = if rest.ends_with("\"\"") {
+                            2
+                        } else if rest.ends_with('"') {
+                            1
+                        } else {
+                            0
+                        };
+                        self.calls_scan = self.calls_buf.len() - keep;
                         return None;
                     }
                 }
@@ -4406,6 +4413,58 @@ mod tests {
         assert!(
             !reporter.output.contains("old_string="),
             "closing tag inside string literal must not leak calls body: {}",
+            reporter.output
+        );
+    }
+
+    #[test]
+    fn printer_handles_multibyte_utf8_and_split_triple_quotes_inside_calls() {
+        let mut reporter = RecordingReporter::default();
+        let mut printer = TurnPrinter::new(true);
+
+        // Chunks end on 3-byte ('—'), 4-byte ('👋'), and 2-byte ('é') UTF-8
+        // characters while inside a triple-quoted string, plus a closing `"""`
+        // split across chunks and a leading `"` right after the opening `"""`.
+        for chunk in [
+            "<calls>\nfinish(summary=\"\"\"\"",
+            "\"Hello —",
+            " wave 👋",
+            " café",
+            " </calls>\"",
+            "\"\");\n</calls>\nAFTER",
+        ] {
+            printer.take(Delta::Content(chunk.to_string()), &mut reporter);
+        }
+        let turn = printer.finish(&mut reporter);
+
+        assert!(turn.content.contains("Hello — wave 👋 café </calls>"));
+        assert!(reporter.output.contains("AFTER"), "{}", reporter.output);
+        assert!(
+            !reporter.output.contains("Hello —"),
+            "triple-quoted calls body must stay hidden: {}",
+            reporter.output
+        );
+    }
+
+    #[test]
+    fn printer_handles_triple_quote_split_two_then_one_quote() {
+        let mut reporter = RecordingReporter::default();
+        let mut printer = TurnPrinter::new(true);
+
+        for chunk in [
+            "<calls>\nwrite_file(path=\"a.txt\", content=\"\"\"em-dash —",
+            "\"\"",
+            "\");\n</calls>\nDONE",
+        ] {
+            printer.take(Delta::Content(chunk.to_string()), &mut reporter);
+        }
+        let turn = printer.finish(&mut reporter);
+
+        assert!(turn.content.contains("em-dash —"));
+        assert!(reporter.output.contains("DONE"), "{}", reporter.output);
+        assert!(
+            !reporter.output.contains("em-dash"),
+            "triple-quoted calls body must stay hidden: {}",
             reporter.output
         );
     }
