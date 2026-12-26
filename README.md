@@ -103,13 +103,33 @@ write_file(path="hello.rs", content="""fn main() {
   examples inside a broken block never execute.
 - **Verbatim triple-quoted strings (`"""..."""`):** source code containing
   quotes, newlines, and backslashes is passed verbatim without JSON escaping.
-- **Incremental enum state machine:** while tokens stream in, `TurnPrinter`
-  (`src/agent/native.rs`) scans `<calls>` blocks with a 3-state enum machine—
-  `CallsQuoteState::{Plain, Quoted(char), Triple}`—across arbitrary chunk
-  boundaries. It hides raw call bodies from the transcript, reports live tool
-  drafting progress, resumes visible prose immediately after `</calls>`, and
-  guarantees that `</calls>` inside a single-, double-, or triple-quoted string
-  never closes the block early.
+
+### Streaming enum state machine (`CallsQuoteState`)
+
+While tokens stream in, `TurnPrinter` (`src/agent/native.rs`) scans `<calls>`
+blocks incrementally across arbitrary chunk boundaries using a 3-state Rust
+enum:
+
+```rust
+enum CallsQuoteState {
+    /// Outside any string literal.
+    Plain,
+    /// Inside a single- or double-quoted string with delimiter `quote`.
+    Quoted(char),
+    /// Inside a triple-quoted verbatim `"""..."""` string.
+    Triple,
+}
+```
+
+<div align="center">
+<img src="assets/calls-state-machine.svg" alt="LL(1) calls streaming enum state machine diagram showing Visible Prose and CallsQuoteState variants Plain, Quoted(char), and Triple" width="880">
+</div>
+
+It hides raw call bodies from the transcript while reporting live tool drafting
+progress, resumes visible prose immediately after `</calls>`, keeps partial
+delimiters across chunk boundaries on UTF-8 char boundaries, and guarantees
+that `</calls>` inside a single-, double-, or triple-quoted string never closes
+the block early.
 
 ## Install
 
