@@ -1,114 +1,139 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 510" width="820" height="510">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 532" width="880" height="532">
   <style>
     text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; fill: #1B1F27; }
-    .paper { fill: #FFFFFF; }
-    .frame { fill: #FFFFFF; stroke: #DCE0E7; stroke-width: 1; }
-    .title { font-size: 17.5px; font-weight: 650; }
+    .frame { fill: #FAFBFD; stroke: #D5DBE3; stroke-width: 1.2; }
+    .title { font-size: 18px; font-weight: 650; }
     .name { font-size: 15px; font-weight: 650; }
     .sub { font-size: 12.5px; fill: #566070; }
     .mono { font-size: 12px; font-family: "SF Mono", SFMono-Regular, ui-monospace, Menlo, Consolas, monospace; fill: #1B1F27; }
     .small { font-size: 11.5px; fill: #566070; }
-    .note { font-size: 13px; fill: #566070; }
-    .c-blue { fill: #E6EFFD; }
-    .m-blue { fill: #C7DBFA; }
-    .a-blue { fill: #1A5FC4; }
-    .t-blue { fill: #1A5FC4; }
-    .w-blue { stroke: #1A5FC4; fill: none; stroke-linecap: butt; stroke-linejoin: round; }
-    .c-amber { fill: #FFF1D9; }
+    .note { font-size: 12.5px; fill: #4A5464; }
+
+    .c-blue  { fill: #EBF2FE; stroke: #A8C7FA; stroke-width: 1.3; }
+    .m-blue  { fill: #C7DBFA; }
+    .a-blue  { fill: #1A5FC4; }
+    .t-blue  { fill: #1A5FC4; }
+    .w-blue  { stroke: #1A5FC4; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+
+    .c-amber { fill: #FFF4E0; stroke: #F5C97B; stroke-width: 1.3; }
     .m-amber { fill: #FFDDA1; }
     .a-amber { fill: #9A5600; }
     .t-amber { fill: #9A5600; }
-    .w-amber { stroke: #9A5600; fill: none; stroke-linecap: butt; stroke-linejoin: round; }
-    .c-teal { fill: #DDF3F1; }
-    .m-teal { fill: #B3E3DE; }
-    .a-teal { fill: #0E7168; }
-    .t-teal { fill: #0E7168; }
-    .w-teal { stroke: #0E7168; fill: none; stroke-linecap: butt; stroke-linejoin: round; }
-    .c-gray { fill: #EEF0F4; }
-    .m-gray { fill: #D9DDE5; }
-    .a-gray { fill: #566070; }
-    .t-gray { fill: #566070; }
-    .w-gray { stroke: #566070; fill: none; stroke-linecap: butt; stroke-linejoin: round; }
+    .w-amber { stroke: #9A5600; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+
+    .c-teal  { fill: #E3F6F4; stroke: #94D8D1; stroke-width: 1.3; }
+    .m-teal  { fill: #B3E3DE; }
+    .a-teal  { fill: #0E7168; }
+    .t-teal  { fill: #0E7168; }
+    .w-teal  { stroke: #0E7168; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+
+    .c-gray  { fill: #F1F3F7; stroke: #C6CDD8; stroke-width: 1.3; }
+    .m-gray  { fill: #D9DDE5; }
+    .a-gray  { fill: #4B5563; }
+    .t-gray  { fill: #4B5563; }
+    .w-gray  { stroke: #566070; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+
+    .pill    { fill: #FFFFFF; stroke: #DCE2EA; stroke-width: 1; }
   </style>
 
-  <!-- Crisp Paper Frame -->
-  <rect x="0.5" y="0.5" width="819" height="509" rx="16" class="frame"/>
+  <defs>
+    <filter id="lift" x="-8%" y="-12%" width="116%" height="132%">
+      <feDropShadow dx="0" dy="1.5" stdDeviation="2" flood-color="#0F172A" flood-opacity="0.10"/>
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0F172A" flood-opacity="0.07"/>
+    </filter>
+  </defs>
 
-  <!-- Figure Title -->
-  <text x="28" y="42" class="title"><tspan class="t-blue">Figure 2.</tspan> Streaming Quote Sub-Automaton (<tspan class="mono" style="font-size:16px">CallsQuoteState</tspan>)</text>
-  <text x="28" y="64" class="sub">Incremental chunk scanner in TurnPrinter: hides &lt;calls&gt; bodies in O(1) per byte on UTF-8 char boundaries</text>
+  <!-- Crisp Outer Surface -->
+  <rect x="0.5" y="0.5" width="879" height="531" rx="16" class="frame"/>
+
+  <!-- Header -->
+  <text x="36" y="40" class="title"><tspan class="t-blue">Figure 2.</tspan> Streaming Quote Sub-Automaton (<tspan class="mono" style="font-size:16px">CallsQuoteState</tspan>)</text>
+  <text x="36" y="62" class="sub">Incremental chunk scanner in TurnPrinter: hides &lt;calls&gt; bodies in O(1) per byte on UTF-8 char boundaries</text>
 
   <!-- Answer Text (Outside <calls>) -->
-  <rect x="28" y="168" width="164" height="104" rx="10" class="c-gray"/>
-  <rect x="98" y="176" width="24" height="24" rx="7" class="m-gray"/>
-  <g transform="translate(102.6 180.6) scale(0.620)" class="a-gray"><path d="M3 18h12v-2H3v2zM3 6v2h18V6H3zm0 7h18v-2H3v2z"/></g>
-  <text x="110" y="218" class="name" text-anchor="middle">Answer Text</text>
-  <text x="110" y="236" class="mono" text-anchor="middle">in_calls = false</text>
-  <text x="110" y="254" class="small" text-anchor="middle">Streams reply live</text>
+  <g filter="url(#lift)">
+    <rect x="36" y="178" width="172" height="106" rx="12" class="c-gray"/>
+    <rect x="110" y="187" width="24" height="24" rx="7" class="m-gray"/>
+    <g transform="translate(114.6 191.6) scale(0.620)" class="a-gray"><path d="M3 18h12v-2H3v2zM3 6v2h18V6H3zm0 7h18v-2H3v2z"/></g>
+    <text x="122" y="230" class="name" text-anchor="middle">Answer Text</text>
+    <text x="122" y="248" class="mono" text-anchor="middle">in_calls = false</text>
+    <text x="122" y="266" class="small" text-anchor="middle">Streams reply live</text>
+  </g>
 
   <!-- Plain (Default inside <calls>) -->
-  <rect x="284" y="168" width="184" height="104" rx="10" class="c-blue"/>
-  <rect x="364" y="176" width="24" height="24" rx="7" class="m-blue"/>
-  <g transform="translate(368.6 180.6) scale(0.620)" class="a-blue"><path d="M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0l4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z"/></g>
-  <text x="376" y="218" class="name" text-anchor="middle">Plain</text>
-  <text x="376" y="236" class="mono" text-anchor="middle">default inside &lt;calls&gt;</text>
-  <text x="376" y="254" class="small" text-anchor="middle">Watches &lt;/calls&gt;, """, ', "</text>
+  <g filter="url(#lift)">
+    <rect x="308" y="178" width="192" height="106" rx="12" class="c-blue"/>
+    <rect x="392" y="187" width="24" height="24" rx="7" class="m-blue"/>
+    <g transform="translate(396.6 191.6) scale(0.620)" class="a-blue"><path d="M9.4 16.6L4.8 12l4.6-4.6L8 6l-6 6 6 6 1.4-1.4zm5.2 0l4.6-4.6-4.6-4.6L16 6l6 6-6 6-1.4-1.4z"/></g>
+    <text x="404" y="230" class="name" text-anchor="middle">Plain</text>
+    <text x="404" y="248" class="mono" text-anchor="middle">default inside &lt;calls&gt;</text>
+    <text x="404" y="266" class="small" text-anchor="middle">Watches &lt;/calls&gt;, """, ', "</text>
+  </g>
 
   <!-- Quoted(char) -->
-  <rect x="576" y="102" width="216" height="104" rx="10" class="c-teal"/>
-  <rect x="672" y="110" width="24" height="24" rx="7" class="m-teal"/>
-  <g transform="translate(676.6 114.6) scale(0.620)" class="a-teal"><path d="M6 17h3l2-4V7H5v6h3zm8 0h3l2-4V7h-6v6h3z"/></g>
-  <text x="684" y="152" class="name" text-anchor="middle">Quoted(char)</text>
-  <text x="684" y="170" class="mono" text-anchor="middle">\ + char skips escape</text>
-  <text x="684" y="188" class="small" text-anchor="middle">Ignores &lt;/calls&gt; in quotes</text>
+  <g filter="url(#lift)">
+    <rect x="616" y="102" width="228" height="106" rx="12" class="c-teal"/>
+    <rect x="718" y="111" width="24" height="24" rx="7" class="m-teal"/>
+    <g transform="translate(722.6 115.6) scale(0.620)" class="a-teal"><path d="M6 17h3l2-4V7H5v6h3zm8 0h3l2-4V7h-6v6h3z"/></g>
+    <text x="730" y="154" class="name" text-anchor="middle">Quoted(char)</text>
+    <text x="730" y="172" class="mono" text-anchor="middle">\ + char skips escape</text>
+    <text x="730" y="190" class="small" text-anchor="middle">Ignores &lt;/calls&gt; in quotes</text>
+  </g>
 
   <!-- Triple -->
-  <rect x="576" y="246" width="216" height="114" rx="10" class="c-amber"/>
-  <rect x="672" y="254" width="24" height="24" rx="7" class="m-amber"/>
-  <g transform="translate(676.6 258.6) scale(0.620)" class="a-amber"><path d="M4 6h16v2H4zm0 5h16v2H4zm0 5h16v2H4z"/></g>
-  <text x="684" y="296" class="name" text-anchor="middle">Triple</text>
-  <text x="684" y="314" class="mono" text-anchor="middle">trim_end_matches('"')</text>
-  <text x="684" y="332" class="small" text-anchor="middle">Keeps 0..=2 trailing "</text>
-  <text x="684" y="348" class="small" text-anchor="middle">Ignores &lt;/calls&gt; in block</text>
+  <g filter="url(#lift)">
+    <rect x="616" y="256" width="228" height="116" rx="12" class="c-amber"/>
+    <rect x="718" y="265" width="24" height="24" rx="7" class="m-amber"/>
+    <g transform="translate(722.6 269.6) scale(0.620)" class="a-amber"><path d="M4 6h16v2H4zm0 5h16v2H4zm0 5h16v2H4z"/></g>
+    <text x="730" y="308" class="name" text-anchor="middle">Triple</text>
+    <text x="730" y="326" class="mono" text-anchor="middle">trim_end_matches('"')</text>
+    <text x="730" y="344" class="small" text-anchor="middle">Keeps 0..=2 trailing "</text>
+    <text x="730" y="360" class="small" text-anchor="middle">Ignores &lt;/calls&gt; in block</text>
+  </g>
 
-  <!-- ===================== EXPLICIT POLYGON ARROWS ===================== -->
+  <!-- ===================== CLEAN ORTHOGONAL ARROWS ===================== -->
   <!-- Answer Text -> Plain -->
-  <path d="M192,202 L276,202" class="w-blue" stroke-width="2.2"/>
-  <polygon points="282,202 272,206.2 274.8,202 272,197.8" class="a-blue"/>
-  <text x="238" y="191" class="mono t-blue" text-anchor="middle">&lt;calls&gt;</text>
+  <path d="M208,210 L300,210" class="w-blue" stroke-width="2.2"/>
+  <polygon points="306,210 296,214.2 298.8,210 296,205.8" class="a-blue"/>
+  <rect x="224" y="182" width="68" height="22" rx="11" class="pill"/>
+  <text x="258" y="197" class="mono t-blue" text-anchor="middle">&lt;calls&gt;</text>
 
   <!-- Plain -> Answer Text -->
-  <path d="M284,238 L200,238" class="w-gray" stroke-width="2.2" stroke-dasharray="6 5"/>
-  <polygon points="194,238 204,233.8 201.2,238 204,242.2" class="a-gray"/>
-  <text x="238" y="256" class="mono t-gray" text-anchor="middle">&lt;/calls&gt;</text>
+  <path d="M308,252 L216,252" class="w-gray" stroke-width="2.2" stroke-dasharray="6 5"/>
+  <polygon points="210,252 220,247.8 217.2,252 220,256.2" class="a-gray"/>
+  <rect x="220" y="260" width="76" height="22" rx="11" class="pill"/>
+  <text x="258" y="275" class="mono t-gray" text-anchor="middle">&lt;/calls&gt;</text>
 
   <!-- Plain -> Quoted(char) -->
-  <path d="M468,192 L512,192 L512,138 L568,138" class="w-teal" stroke-width="2.2"/>
-  <polygon points="574,138 564,142.2 566.8,138 564,133.8" class="a-teal"/>
-  <rect x="492" y="114" width="66" height="17" rx="4" class="paper"/>
-  <text x="525" y="126" class="mono t-teal" text-anchor="middle">'"' | '\''</text>
+  <path d="M404,178 L404,136 L608,136" class="w-teal" stroke-width="2.2"/>
+  <polygon points="614,136 604,140.2 606.8,136 604,131.8" class="a-teal"/>
+  <rect x="468" y="125" width="78" height="22" rx="11" class="pill"/>
+  <text x="507" y="140" class="mono t-teal" text-anchor="middle">'"' | '\''</text>
 
   <!-- Quoted(char) -> Plain -->
-  <path d="M576,174 L536,174 L536,214 L476,214" class="w-blue" stroke-width="2.0" stroke-dasharray="6 5"/>
-  <polygon points="470,214 480,209.8 477.2,214 480,218.2" class="a-blue"/>
-  <text x="524" y="206" class="small t-blue" text-anchor="middle">quote</text>
+  <path d="M616,184 L548,184 L548,214 L508,214" class="w-blue" stroke-width="2.0" stroke-dasharray="6 5"/>
+  <polygon points="502,214 512,209.8 509.2,214 512,218.2" class="a-blue"/>
+  <rect x="524" y="173" width="60" height="22" rx="11" class="pill"/>
+  <text x="554" y="188" class="small t-blue" text-anchor="middle">quote</text>
 
   <!-- Plain -> Triple -->
-  <path d="M468,248 L512,248 L512,284 L568,284" class="w-amber" stroke-width="2.2"/>
-  <polygon points="574,284 564,288.2 566.8,284 564,279.8" class="a-amber"/>
-  <rect x="518" y="264" width="38" height="17" rx="4" class="paper"/>
-  <text x="537" y="276" class="mono t-amber" text-anchor="middle">"""</text>
+  <path d="M500,254 L552,254 L552,294 L608,294" class="w-amber" stroke-width="2.2"/>
+  <polygon points="614,294 604,298.2 606.8,294 604,289.8" class="a-amber"/>
+  <rect x="530" y="243" width="46" height="22" rx="11" class="pill"/>
+  <text x="553" y="258" class="mono t-amber" text-anchor="middle">"""</text>
 
   <!-- Triple -> Plain -->
-  <path d="M576,324 L376,324 L376,280" class="w-blue" stroke-width="2.0" stroke-dasharray="6 5"/>
-  <polygon points="376,274 380.2,284 376,281.2 371.8,284" class="a-blue"/>
-  <rect x="424" y="315" width="84" height="17" rx="4" class="paper"/>
-  <text x="466" y="327" class="mono t-blue" text-anchor="middle">closing """</text>
+  <path d="M616,342 L404,342 L404,292" class="w-blue" stroke-width="2.0" stroke-dasharray="6 5"/>
+  <polygon points="404,286 408.2,296 404,293.2 399.8,296" class="a-blue"/>
+  <rect x="462" y="331" width="94" height="22" rx="11" class="pill"/>
+  <text x="509" y="346" class="mono t-blue" text-anchor="middle">closing """</text>
 
   <!-- Bottom Material Info Callout Box -->
-  <rect x="28" y="392" width="764" height="90" rx="12" class="c-gray"/>
-  <g transform="translate(42 406) scale(0.833)" class="a-gray"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 15c-.55 0-1-.45-1-1v-4c0-.55.45-1 1-1s1 .45 1 1v4c0 .55-.45 1-1 1zm1-8h-2V7h2v2z"/></g>
-  <text x="74" y="421" class="note">In Triple state, advancing calls_scan by rest.trim_end_matches('"').len() is branchless, retains 0..=2 trailing</text>
-  <text x="74" y="441" class="note">quotes across chunk splits, never moves backwards, and always lands on a valid UTF-8 character boundary.</text>
-  <text x="74" y="465" class="note">Because Plain is the only state that recognizes &lt;/calls&gt;, tags inside string literals never close the block early.</text>
+  <g filter="url(#lift)">
+    <rect x="36" y="408" width="808" height="92" rx="12" class="c-gray"/>
+    <g transform="translate(52 424) scale(0.833)" class="a-gray"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 15c-.55 0-1-.45-1-1v-4c0-.55.45-1 1-1s1 .45 1 1v4c0 .55-.45 1-1 1zm1-8h-2V7h2v2z"/></g>
+    <text x="84" y="438" class="note">In Triple state, advancing calls_scan by rest.trim_end_matches('"').len() is branchless, retains 0..=2 trailing</text>
+    <text x="84" y="458" class="note">quotes across chunk splits, never moves backwards, and always lands on a valid UTF-8 character boundary.</text>
+    <text x="84" y="482" class="note">Because Plain is the only state that recognizes &lt;/calls&gt;, tags inside string literals never close the block early.</text>
+  </g>
 </svg>
