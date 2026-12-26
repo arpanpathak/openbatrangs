@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 520" width="960" height="520" role="img" aria-labelledby="title desc">
   <title id="title">openbatrangs LL(1) &lt;calls&gt; Streaming Enum State Machine</title>
-  <desc id="desc">Material Design state machine diagram showing Visible prose mode and the CallsQuoteState enum states (Plain, Quoted(char), Triple) with their transitions.</desc>
+  <desc id="desc">Material Design state machine diagram showing Answer Text mode and the CallsQuoteState enum states (Plain, Quoted(char), Triple) with their transitions.</desc>
 
   <defs>
     <!-- Material Elevation Shadows -->
@@ -56,7 +56,7 @@
     <rect x="34" y="180" width="176" height="118" rx="16" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
     <rect x="34" y="180" width="176" height="34" rx="16" fill="#334155"/>
     <rect x="34" y="198" width="176" height="16" fill="#334155"/>
-    <text x="122" y="202" text-anchor="middle" class="font-sans state-title" fill="#FFFFFF">Visible Prose</text>
+    <text x="122" y="202" text-anchor="middle" class="font-sans state-title" fill="#FFFFFF">Answer Text</text>
     <text x="122" y="238" text-anchor="middle" class="font-mono state-sub" fill="#334155">in_calls_block = false</text>
     <text x="122" y="258" text-anchor="middle" class="font-sans state-sub" fill="#64748B">Streams answer text live</text>
     <text x="122" y="276" text-anchor="middle" class="font-sans state-sub" fill="#64748B">Buffers partial &lt;calls&gt;</text>
