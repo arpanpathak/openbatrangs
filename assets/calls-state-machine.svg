@@ -45,7 +45,7 @@
 
   <!-- Header -->
   <text x="36" y="42" class="font-sans title">LL(1) &lt;calls&gt; Streaming Enum State Machine</text>
-  <text x="36" y="62" class="font-sans subtitle">Incremental chunk scanner in TurnPrinter (src/agent/native.rs) — O(1) per byte, UTF-8 safe, zero backtracking</text>
+  <text x="36" y="62" class="font-sans subtitle">Incremental chunk scanner in TurnPrinter (src/agent/native.rs) · O(1) per byte, UTF-8 safe, zero backtracking</text>
 
   <!-- Container: Inside <calls> block (CallsQuoteState enum) -->
   <rect x="278" y="86" width="648" height="398" rx="18" fill="#EEF2FF" fill-opacity="0.55" stroke="#C7D2FE" stroke-width="1.5" stroke-dasharray="6 5"/>
