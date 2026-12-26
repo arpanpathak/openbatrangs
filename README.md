@@ -83,7 +83,37 @@ only for the hardware or the VM time.
 The logos belong to their owners. Their sources are listed in
 [`assets/engines/README.md`](assets/engines/README.md).
 
-## Tool-call grammar and streaming state machine
+## Agent state machine and LL(1) tool-call grammar
+
+### Agent loop enum state machine (`enum State`)
+
+Every agent run in `openbatrangs` (`Run::run` in `src/agent/native.rs`) is
+driven by an explicit 13-state Rust enum state machine—no hidden boolean flag
+spaghetti, every recovery path and completion gate is a typed state:
+
+```rust
+enum State {
+    Ask,                                      // Check step budget & compact context
+    Stream,                                   // Stream deltas via TurnPrinter + CallsQuoteState
+    Reply(Turn),                              // Parse LL(1) <calls> or classify text reply
+    RunTools(Turn),                           // Execute tools in sandbox & evaluate CallOutcome
+    EmptyTurn,                                // Empty reply → retry with feedback
+    Cut,                                      // Output token limit hit → retry with feedback
+    Runaway,                                  // Repeat/template loop stopped → retry with feedback
+    BrokenCall,                               // Malformed/unwrapped tool call → retry with feedback
+    Answer(String),                           // Text answer → promise/check gate → Done or Ask
+    Finish { summary: String, was_streamed: bool }, // finish() tool → check gate → Done or Ask
+    AskUser(Question),                        // ask_user() tool → await user reply → Done
+    GiveUp,                                   // Step budget exhausted → Done
+    Done,                                     // Terminal state
+}
+```
+
+<div align="center">
+<img src="assets/agent-state-machine.svg" alt="openbatrangs full 13-state Rust enum State agent loop diagram" width="960">
+</div>
+
+### LL(1) `<calls>` tool-call grammar
 
 openbatrangs supports a deterministic **LL(1) `<calls>` tool-call grammar**
 (`src/agent/calls_grammar.rs`) alongside native OpenAI tool calling:
@@ -104,9 +134,9 @@ write_file(path="hello.rs", content="""fn main() {
 - **Verbatim triple-quoted strings (`"""..."""`):** source code containing
   quotes, newlines, and backslashes is passed verbatim without JSON escaping.
 
-### Streaming enum state machine (`CallsQuoteState`)
+### Streaming quote enum sub-machine (`CallsQuoteState`)
 
-While tokens stream in, `TurnPrinter` (`src/agent/native.rs`) scans `<calls>`
+Inside `State::Stream`, `TurnPrinter` (`src/agent/native.rs`) scans `<calls>`
 blocks incrementally across arbitrary chunk boundaries using a 3-state Rust
 enum:
 
@@ -122,11 +152,11 @@ enum CallsQuoteState {
 ```
 
 <div align="center">
-<img src="assets/calls-state-machine.svg" alt="LL(1) calls streaming enum state machine diagram showing Visible Prose and CallsQuoteState variants Plain, Quoted(char), and Triple" width="880">
+<img src="assets/calls-state-machine.svg" alt="LL(1) calls streaming enum state machine diagram showing Answer Text and CallsQuoteState variants Plain, Quoted(char), and Triple" width="880">
 </div>
 
 It hides raw call bodies from the transcript while reporting live tool drafting
-progress, resumes visible prose immediately after `</calls>`, keeps partial
+progress, resumes normal answer text immediately after `</calls>`, keeps partial
 delimiters across chunk boundaries on UTF-8 char boundaries, and guarantees
 that `</calls>` inside a single-, double-, or triple-quoted string never closes
 the block early.

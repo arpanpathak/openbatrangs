@@ -1,0 +1,263 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 690" width="1120" height="690" role="img" aria-labelledby="title desc">
+  <title id="title">openbatrangs Full Agent Enum State Machine</title>
+  <desc id="desc">Material Design state machine diagram of the complete 13-state Rust enum State in src/agent/native.rs, including recovery states, tool execution, completion gates, and terminal states.</desc>
+
+  <defs>
+    <filter id="elev-1" x="-8%" y="-10%" width="116%" height="128%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0F172A" flood-opacity="0.08"/>
+      <feDropShadow dx="0" dy="1" stdDeviation="1" flood-color="#0F172A" flood-opacity="0.05"/>
+    </filter>
+    <filter id="elev-2" x="-10%" y="-12%" width="120%" height="132%">
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0F172A" flood-opacity="0.10"/>
+      <feDropShadow dx="0" dy="1" stdDeviation="2" flood-color="#0F172A" flood-opacity="0.06"/>
+    </filter>
+
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#4F46E5"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0D9488"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#D97706"/>
+    </marker>
+    <marker id="arrow-rose" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#E11D48"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#059669"/>
+    </marker>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#475569"/>
+    </marker>
+
+    <style>
+      .font-sans { font-family: "Roboto", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .font-mono { font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .title { font-size: 20px; font-weight: 700; fill: #0F172A; letter-spacing: -0.01em; }
+      .subtitle { font-size: 12.5px; font-weight: 500; fill: #475569; }
+      .zone-label { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; }
+      .state-title { font-size: 14px; font-weight: 700; }
+      .state-sub { font-size: 11px; font-weight: 500; }
+      .edge-text { font-size: 11px; font-weight: 600; }
+      .chip-text { font-size: 10.5px; font-weight: 600; }
+    </style>
+  </defs>
+
+  <!-- Outer Material Surface -->
+  <rect x="8" y="8" width="1104" height="674" rx="22" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="36" y="42" class="font-sans title">openbatrangs Agent Loop — Full Rust Enum State Machine</text>
+  <text x="36" y="62" class="font-sans subtitle">All 13 states of enum State in Run::run (src/agent/native.rs) · Deterministic transitions with recovery and completion gates</text>
+
+  <!-- Zone 1: Recovery & Retry States (Top Right) -->
+  <rect x="330" y="84" width="750" height="126" rx="16" fill="#FFF1F2" fill-opacity="0.65" stroke="#FECDD3" stroke-width="1.5" stroke-dasharray="6 5"/>
+  <text x="348" y="106" class="font-sans zone-label" fill="#BE123C">Recovery &amp; Feedback States (append correction message → loop back to Ask)</text>
+
+  <!-- Zone 2: Core Execution Pipeline (Middle) -->
+  <rect x="34" y="232" width="1046" height="168" rx="16" fill="#EEF2FF" fill-opacity="0.55" stroke="#C7D2FE" stroke-width="1.5" stroke-dasharray="6 5"/>
+  <text x="52" y="254" class="font-sans zone-label" fill="#3730A3">Core Turn Pipeline (Ask → Stream → Reply / RunTools)</text>
+
+  <!-- Zone 3: Exit & Terminal States (Bottom) -->
+  <rect x="34" y="432" width="1046" height="224" rx="16" fill="#ECFDF5" fill-opacity="0.55" stroke="#A7F3D0" stroke-width="1.5" stroke-dasharray="6 5"/>
+  <text x="52" y="454" class="font-sans zone-label" fill="#065F46">Completion Gates &amp; Terminal States</text>
+
+  <!-- ===================== RECOVERY NODES (Row 1) ===================== -->
+  <!-- Runaway -->
+  <g filter="url(#elev-1)">
+    <rect x="352" y="120" width="154" height="72" rx="14" fill="#FFFFFF" stroke="#FB7185" stroke-width="1.8"/>
+    <rect x="352" y="120" width="154" height="28" rx="14" fill="#E11D48"/>
+    <rect x="352" y="134" width="154" height="14" fill="#E11D48"/>
+    <text x="429" y="139" text-anchor="middle" class="font-mono state-title" fill="#FFFFFF">Runaway</text>
+    <text x="429" y="166" text-anchor="middle" class="font-sans state-sub" fill="#475569">Repeat loop stopped</text>
+    <text x="429" y="182" text-anchor="middle" class="font-mono state-sub" fill="#BE123C">→ Ask</text>
+  </g>
+
+  <!-- Cut -->
+  <g filter="url(#elev-1)">
+    <rect x="528" y="120" width="154" height="72" rx="14" fill="#FFFFFF" stroke="#FB7185" stroke-width="1.8"/>
+    <rect x="528" y="120" width="154" height="28" rx="14" fill="#E11D48"/>
+    <rect x="528" y="134" width="154" height="14" fill="#E11D48"/>
+    <text x="605" y="139" text-anchor="middle" class="font-mono state-title" fill="#FFFFFF">Cut</text>
+    <text x="605" y="166" text-anchor="middle" class="font-sans state-sub" fill="#475569">Hit output token limit</text>
+    <text x="605" y="182" text-anchor="middle" class="font-mono state-sub" fill="#BE123C">→ Ask</text>
+  </g>
+
+  <!-- EmptyTurn -->
+  <g filter="url(#elev-1)">
+    <rect x="704" y="120" width="166" height="72" rx="14" fill="#FFFFFF" stroke="#FBBF24" stroke-width="1.8"/>
+    <rect x="704" y="120" width="166" height="28" rx="14" fill="#D97706"/>
+    <rect x="704" y="134" width="166" height="14" fill="#D97706"/>
+    <text x="787" y="139" text-anchor="middle" class="font-mono state-title" fill="#FFFFFF">EmptyTurn</text>
+    <text x="787" y="166" text-anchor="middle" class="font-sans state-sub" fill="#475569">Empty model response</text>
+    <text x="787" y="182" text-anchor="middle" class="font-mono state-sub" fill="#B45309">→ Ask</text>
+  </g>
+
+  <!-- BrokenCall -->
+  <g filter="url(#elev-1)">
+    <rect x="892" y="120" width="166" height="72" rx="14" fill="#FFFFFF" stroke="#FBBF24" stroke-width="1.8"/>
+    <rect x="892" y="120" width="166" height="28" rx="14" fill="#D97706"/>
+    <rect x="892" y="134" width="166" height="14" fill="#D97706"/>
+    <text x="975" y="139" text-anchor="middle" class="font-mono state-title" fill="#FFFFFF">BrokenCall</text>
+    <text x="975" y="166" text-anchor="middle" class="font-sans state-sub" fill="#475569">Malformed / bare tag</text>
+    <text x="975" y="182" text-anchor="middle" class="font-mono state-sub" fill="#B45309">→ Ask</text>
+  </g>
+
+  <!-- ===================== CORE PIPELINE NODES (Row 2) ===================== -->
+  <!-- Ask (Entry) -->
+  <g filter="url(#elev-2)">
+    <rect x="56" y="274" width="186" height="104" rx="16" fill="#FFFFFF" stroke="#818CF8" stroke-width="2.2"/>
+    <rect x="56" y="274" width="186" height="32" rx="16" fill="#4F46E5"/>
+    <rect x="56" y="290" width="186" height="16" fill="#4F46E5"/>
+    <text x="128" y="295" text-anchor="middle" class="font-mono state-title" fill="#FFFFFF">Ask</text>
+    <rect x="184" y="281" width="46" height="18" rx="9" fill="#E0E7FF"/>
+    <text x="207" y="294" text-anchor="middle" class="font-sans chip-text" fill="#3730A3">start</text>
+    <text x="149" y="328" text-anchor="middle" class="font-sans state-sub" fill="#1E293B">Check step budget &amp;</text>
+    <text x="149" y="344" text-anchor="middle" class="font-sans state-sub" fill="#1E293B">compact context window</text>
+    <text x="149" y="364" text-anchor="middle" class="font-mono state-sub" fill="#4338CA">budget ok → Stream</text>
+  </g>
+
+  <!-- Stream -->
+  <g filter="url(#elev-2)">
+    <rect x="322" y="274" width="214" height="104" rx="16" fill="#FFFFFF" stroke="#818CF8" stroke-width="2"/>
+    <rect x="322" y="274" width="214" height="32" rx="16" fill="#4F46E5"/>
+    <rect x="322" y="290" width="214" height="16" fill="#4F46E5"/>
+    <text x="429" y="295" text-anchor="middle" class="font-mono state-title" fill="#FFFFFF">Stream</text>
+    <text x="429" y="328" text-anchor="middle" class="font-sans state-sub" fill="#1E293B">Stream deltas via TurnPrinter</text>
+    <text x="429" y="344" text-anchor="middle" class="font-mono state-sub" fill="#4338CA">CallsQuoteState sub-machine</text>
+    <text x="429" y="364" text-anchor="middle" class="font-sans state-sub" fill="#64748B">Live runaway + cut detection</text>
+  </g>
+
+  <!-- Reply(Turn) -->
+  <g filter="url(#elev-2)">
+    <rect x="614" y="274" width="204" height="104" rx="16" fill="#FFFFFF" stroke="#2DD4BF" stroke-width="2"/>
+    <rect x="614" y="274" width="204" height="32" rx="16" fill="#0D9488"/>
+    <rect x="614" y="290" width="204" height="16" fill="#0D9488"/>
+    <text x="716" y="295" text-anchor="middle" class="font-mono state-title" fill="#FFFFFF">Reply(Turn)</text>
+    <text x="716" y="328" text-anchor="middle" class="font-sans state-sub" fill="#1E293B">No structured tool_calls</text>
+    <text x="716" y="344" text-anchor="middle" class="font-sans state-sub" fill="#0F766E">Parse LL(1) &lt;calls&gt; grammar</text>
+    <text x="716" y="364" text-anchor="middle" class="font-sans state-sub" fill="#64748B">or classify text reply</text>
+  </g>
+
+  <!-- RunTools(Turn) -->
+  <g filter="url(#elev-2)">
+    <rect x="866" y="274" width="194" height="104" rx="16" fill="#FFFFFF" stroke="#2DD4BF" stroke-width="2"/>
+    <rect x="866" y="274" width="194" height="32" rx="16" fill="#0D9488"/>
+    <rect x="866" y="290" width="194" height="16" fill="#0D9488"/>
+    <text x="963" y="295" text-anchor="middle" class="font-mono state-title" fill="#FFFFFF">RunTools(Turn)</text>
+    <text x="963" y="328" text-anchor="middle" class="font-sans state-sub" fill="#1E293B">Execute 11-tool alphabet</text>
+    <text x="963" y="344" text-anchor="middle" class="font-sans state-sub" fill="#0F766E">Sandbox + confirm prompts</text>
+    <text x="963" y="364" text-anchor="middle" class="font-mono state-sub" fill="#64748B">CallOutcome::next_state</text>
+  </g>
+
+  <!-- ===================== EXIT / TERMINAL NODES (Row 3) ===================== -->
+  <!-- GiveUp -->
+  <g filter="url(#elev-1)">
+    <rect x="56" y="476" width="176" height="86" rx="14" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.8"/>
+    <rect x="56" y="476" width="176" height="30" rx="14" fill="#475569"/>
+    <rect x="56" y="492" width="176" height="14" fill="#475569"/>
+    <text x="144" y="496" text-anchor="middle" class="font-mono state-title" fill="#FFFFFF">GiveUp</text>
+    <text x="144" y="528" text-anchor="middle" class="font-sans state-sub" fill="#475569">Step budget exhausted</text>
+    <text x="144" y="546" text-anchor="middle" class="font-mono state-sub" fill="#334155">report limit → Done</text>
+  </g>
+
+  <!-- Answer(String) -->
+  <g filter="url(#elev-1)">
+    <rect x="276" y="476" width="212" height="86" rx="14" fill="#FFFFFF" stroke="#34D399" stroke-width="1.8"/>
+    <rect x="276" y="476" width="212" height="30" rx="14" fill="#059669"/>
+    <rect x="276" y="492" width="212" height="14" fill="#059669"/>
+    <text x="382" y="496" text-anchor="middle" class="font-mono state-title" fill="#FFFFFF">Answer(String)</text>
+    <text x="382" y="526" text-anchor="middle" class="font-sans state-sub" fill="#1E293B">Text reply · promise &amp; check gate</text>
+    <text x="382" y="544" text-anchor="middle" class="font-mono state-sub" fill="#047857">retry → Ask | ok → Done</text>
+  </g>
+
+  <!-- Finish { summary, was_streamed } -->
+  <g filter="url(#elev-1)">
+    <rect x="530" y="476" width="246" height="86" rx="14" fill="#FFFFFF" stroke="#34D399" stroke-width="1.8"/>
+    <rect x="530" y="476" width="246" height="30" rx="14" fill="#059669"/>
+    <rect x="530" y="492" width="246" height="14" fill="#059669"/>
+    <text x="653" y="496" text-anchor="middle" class="font-mono state-title" fill="#FFFFFF">Finish { summary, .. }</text>
+    <text x="653" y="526" text-anchor="middle" class="font-sans state-sub" fill="#1E293B">finish() tool · dedupes text</text>
+    <text x="653" y="544" text-anchor="middle" class="font-mono state-sub" fill="#047857">needs_check → Ask | ok → Done</text>
+  </g>
+
+  <!-- AskUser(Question) -->
+  <g filter="url(#elev-1)">
+    <rect x="818" y="476" width="242" height="86" rx="14" fill="#FFFFFF" stroke="#34D399" stroke-width="1.8"/>
+    <rect x="818" y="476" width="242" height="30" rx="14" fill="#059669"/>
+    <rect x="818" y="492" width="242" height="14" fill="#059669"/>
+    <text x="939" y="496" text-anchor="middle" class="font-mono state-title" fill="#FFFFFF">AskUser(Question)</text>
+    <text x="939" y="526" text-anchor="middle" class="font-sans state-sub" fill="#1E293B">ask_user() tool · show choices</text>
+    <text x="939" y="544" text-anchor="middle" class="font-mono state-sub" fill="#047857">await user reply → Done</text>
+  </g>
+
+  <!-- Done (Terminal) -->
+  <g filter="url(#elev-2)">
+    <rect x="444" y="592" width="232" height="48" rx="24" fill="#0F172A"/>
+    <text x="560" y="621" text-anchor="middle" class="font-mono state-title" fill="#FFFFFF">Done  (return Ok(()))</text>
+  </g>
+
+  <!-- ===================== TRANSITION ARROWS ===================== -->
+  <!-- Ask -> Stream -->
+  <path d="M 242 326 L 319 326" fill="none" stroke="#4F46E5" stroke-width="2.2" marker-end="url(#arrow-indigo)"/>
+  <rect x="252" y="302" width="58" height="20" rx="10" fill="#FFFFFF" stroke="#C7D2FE"/>
+  <text x="281" y="316" text-anchor="middle" class="font-sans edge-text" fill="#4338CA">next step</text>
+
+  <!-- Ask -> GiveUp -->
+  <path d="M 144 378 L 144 473" fill="none" stroke="#475569" stroke-width="2" marker-end="url(#arrow-slate)"/>
+  <rect x="92" y="400" width="104" height="20" rx="10" fill="#FFFFFF" stroke="#CBD5E1"/>
+  <text x="144" y="414" text-anchor="middle" class="font-sans edge-text" fill="#334155">step limit hit</text>
+
+  <!-- Stream -> Runaway -->
+  <path d="M 429 274 L 429 195" fill="none" stroke="#E11D48" stroke-width="2" marker-end="url(#arrow-rose)"/>
+
+  <!-- Stream -> Cut -->
+  <path d="M 484 274 C 520 238, 560 220, 588 195" fill="none" stroke="#E11D48" stroke-width="2" marker-end="url(#arrow-rose)"/>
+
+  <!-- Stream -> Reply(Turn) -->
+  <path d="M 536 326 L 611 326" fill="none" stroke="#0D9488" stroke-width="2.2" marker-end="url(#arrow-teal)"/>
+  <rect x="546" y="302" width="58" height="20" rx="10" fill="#FFFFFF" stroke="#99F6E4"/>
+  <text x="575" y="316" text-anchor="middle" class="font-sans edge-text" fill="#0F766E">text turn</text>
+
+  <!-- Stream -> RunTools(Turn) (native tool_calls bypass Reply) -->
+  <path d="M 464 378 C 560 416, 820 416, 918 380" fill="none" stroke="#0D9488" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arrow-teal)"/>
+  <rect x="646" y="394" width="144" height="20" rx="10" fill="#FFFFFF" stroke="#99F6E4"/>
+  <text x="718" y="408" text-anchor="middle" class="font-mono edge-text" fill="#0F766E">native tool_calls</text>
+
+  <!-- Reply -> RunTools -->
+  <path d="M 818 326 L 863 326" fill="none" stroke="#0D9488" stroke-width="2.2" marker-end="url(#arrow-teal)"/>
+  <rect x="820" y="300" width="44" height="20" rx="10" fill="#FFFFFF" stroke="#99F6E4"/>
+  <text x="842" y="314" text-anchor="middle" class="font-mono edge-text" fill="#0F766E">LL(1)</text>
+
+  <!-- Reply -> EmptyTurn -->
+  <path d="M 738 274 L 774 195" fill="none" stroke="#D97706" stroke-width="2" marker-end="url(#arrow-amber)"/>
+
+  <!-- Reply -> BrokenCall -->
+  <path d="M 786 274 C 840 236, 902 222, 954 195" fill="none" stroke="#D97706" stroke-width="2" marker-end="url(#arrow-amber)"/>
+
+  <!-- Reply -> Answer -->
+  <path d="M 656 378 C 580 422, 466 436, 408 473" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arrow-emerald)"/>
+
+  <!-- RunTools -> Finish -->
+  <path d="M 922 378 C 844 426, 744 438, 676 473" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arrow-emerald)"/>
+
+  <!-- RunTools -> AskUser -->
+  <path d="M 963 378 L 963 473" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arrow-emerald)"/>
+
+  <!-- Recovery zone -> Ask (shared return rail on left) -->
+  <path d="M 330 148 L 149 148 L 149 271" fill="none" stroke="#BE123C" stroke-width="2.2" marker-end="url(#arrow-rose)"/>
+  <rect x="166" y="136" width="144" height="24" rx="12" fill="#FFFFFF" stroke="#FECDD3"/>
+  <text x="238" y="152" text-anchor="middle" class="font-sans edge-text" fill="#BE123C">retry with feedback</text>
+
+  <!-- RunTools -> Ask (tool results / failure loop via top-right return) -->
+  <path d="M 1030 274 L 1030 222 L 194 222 L 194 271" fill="none" stroke="#4F46E5" stroke-width="1.8" stroke-dasharray="5 4" marker-end="url(#arrow-indigo)"/>
+  <rect x="464" y="210" width="218" height="22" rx="11" fill="#FFFFFF" stroke="#C7D2FE"/>
+  <text x="573" y="225" text-anchor="middle" class="font-sans edge-text" fill="#4338CA">tool results / failure → next step</text>
+
+  <!-- Exits -> Done -->
+  <path d="M 144 562 C 144 616, 320 616, 441 616" fill="none" stroke="#475569" stroke-width="2" marker-end="url(#arrow-slate)"/>
+  <path d="M 382 562 C 382 586, 430 598, 466 604" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arrow-emerald)"/>
+  <path d="M 653 562 C 653 586, 618 596, 594 600" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arrow-emerald)"/>
+  <path d="M 939 562 C 939 616, 780 616, 679 616" fill="none" stroke="#059669" stroke-width="2" marker-end="url(#arrow-emerald)"/>
+</svg>
